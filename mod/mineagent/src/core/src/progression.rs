@@ -944,7 +944,7 @@ impl<'a> Survey<'a> {
     fn branch_supply(&self, log: &Json) -> Option<Json> {
         let s = self.s;
         if !self.fast_credits || !self.pinned || !self.dig
-            || !(1..=2).contains(&self.tier) || s.food < 18 || s.health < 18.
+            || !(1..=3).contains(&self.tier) || s.food < 18 || s.health < 18.
             || !self.pickup_safe() || s.damage_taken > 0. || s.gliding || s.feet().y < 48
             || s.count("crafting_table") == 0 || log.s("tool") != Some("baritone.mine")
             || !s.block_reach.is_finite() || s.block_reach <= 0.
@@ -2505,10 +2505,15 @@ impl<'a> Survey<'a> {
     // not just the next eight-ore load. Reserve handles for both picks.
     fn conventional_fuel(&mut self, next: &Json, events: &EventStore) -> Option<Json> {
         let s = self.s;
+        // A rebuild after losing the shield needs *more* boards. Allow
+        // the same dry surface pickup before returning to iron, but do
+        // not send an unshielded miner into a cave for optional supplies.
+        let rebuild = s.count("shield") == 0;
         if !self.fast_credits || self.survey_lakes || !self.pinned || !self.dig
             || !matches!(self.tier, 2 | 3) || self.ore_trip(next)?.0 != 2
             || next.i("nearbyMatches") != Some(0)
-            || s.count("iron_chestplate") == 0 || s.count("shield") == 0
+            || s.count("iron_chestplate") == 0
+            || rebuild && (s.feet().y < 48 || self.prepared_food() < TRAVEL_MINIMUM)
             || s.count("crafting_table") == 0 || s.count("furnace") == 0
             || s.health < 18. || s.food < 18 || s.gliding || s.damage_taken > 0.
             || self.nutrition < TRAVEL_MINIMUM || !self.pickup_safe()
@@ -2520,17 +2525,20 @@ impl<'a> Survey<'a> {
                 && it.durability_left().is_none_or(|left| left >= 3))
             { bill += cost; }
         }
+        let sword = rebuild && !self.melee_ready();
+        bill += u32::from(rebuild) + 2 * u32::from(sword);
         let need = bill.saturating_sub(s.count("iron_ingot")) * 200;
-        let handles = if self.tier == 2 { 4 } else { 2 };
-        let reserve = 2 * u32::from(s.count("stick") < handles);
+        let handles = (if self.tier == 2 { 4 } else { 2 }) + u32::from(sword);
+        let reserve = 6 * u32::from(rebuild) + 2 * handles.saturating_sub(s.count("stick")).div_ceil(4);
+        let missing_boards = rebuild && self.count("planks") + 4 * self.count("log") < reserve;
         // Optimistic continuous burn: take extra fuel only for a proven
         // shortfall even if every batch could use its entire last plank.
-        if self.iron_fuel_ticks(handles, reserve)? >= need { return None; }
-        if s.count("coal") + s.count("charcoal") == 0 && self.pickup_ready(events, "coalReserve")
+        if !missing_boards && self.iron_fuel_ticks(handles, reserve)? >= need { return None; }
+        if !missing_boards && s.count("coal") + s.count("charcoal") == 0 && self.pickup_ready(events, "coalReserve")
             && let Some(step) = self.adjacent_coal(8)
         { return Some(step); }
-        // Iron-pick departures already have their own timber policy.
-        if self.tier != 2 || s.feet().y < 48 || !self.needs_optional_timber(true, events)
+        // Shielded iron-pick departures have their own timber policy.
+        if !rebuild && self.tier != 2 || s.feet().y < 48 || !self.needs_optional_timber(true, events)
             || self.prepared_food() < 6
         { return None; }
         let log = self.gather(LOGS, "log");
@@ -2538,7 +2546,7 @@ impl<'a> Survey<'a> {
             log
         } else if let Some(branch) = self.branch_supply(&log) {
             branch
-        } else if self.unfunded_mine() {
+        } else if rebuild || self.unfunded_mine() {
             self.departure_trunk(false)?
         } else {
             return None;
@@ -3288,6 +3296,13 @@ impl<'a> Survey<'a> {
             && (s.count("water_bucket") > 0 || self.tier >= 4 && s.count("bucket") > 0)
     }
 
+    fn melee_ready(&self) -> bool {
+        self.s.inventory.iter().take(36).flatten().any(|it| it.count > 0
+            && (it.short().ends_with("_axe") || it.short().ends_with("_sword"))
+            && crate::inventory::attack_damage(it.short()) >= 6.
+            && it.durability_left().is_none_or(|n| n > 10))
+    }
+
     fn gear(&mut self) -> Option<(&'static str, Json)> {
         let s = self.s;
         if self.tier < 2 {
@@ -3312,11 +3327,7 @@ impl<'a> Survey<'a> {
         // trip. Conventional mining checks both major pieces below.
         let lean = launch.is_some() || (self.fast_start && self.survey_lakes && s.health >= 16. && s.food >= 16
             && (lake || self.near("nether_portal").is_some()));
-        if lean && !s.inventory.iter().take(36).flatten().any(|it| it.count > 0
-            && (it.short().ends_with("_axe") || it.short().ends_with("_sword"))
-            && crate::inventory::attack_damage(it.short()) >= 6.
-            && it.durability_left().is_none_or(|n| n > 10))
-            && workshop::find_recipe(s, "stone_axe").is_some()
+        if lean && !self.melee_ready() && workshop::find_recipe(s, "stone_axe").is_some()
         {
             return Some(("combat", self.need("stone_axe", s.count("stone_axe") + 1)));
         }
@@ -3338,12 +3349,7 @@ impl<'a> Survey<'a> {
                 missing.push(piece);
             }
         }
-        if !s.inventory.iter().take(36).flatten().any(|it| {
-            it.count > 0
-                && it.durability_left().is_none_or(|n| n > 10)
-                && (it.short().ends_with("_axe") || it.short().ends_with("_sword"))
-                && crate::inventory::attack_damage(it.short()) >= 6.
-        }) {
+        if !self.melee_ready() {
             due += 2;
             first.get_or_insert(("combat", "iron_sword", 2));
             missing.push("iron_sword");
@@ -6962,6 +6968,61 @@ mod tests {
             let p = go(&t, &world, args);
             assert_ne!(next(&p).b("armorTimber"), Some(true), "{reason}: {p}");
             if reason == "coal" { assert_eq!(next(&p).b("coalReserve"), Some(true), "{p}"); }
+        }
+    }
+
+    #[test]
+    fn unshielded_rebuild_batches_reachable_wood_for_gear_and_both_pick_tiers() {
+        // Two surface departures after losing the initial kit. One had
+        // two boards and six iron, the other a stone pick and one log.
+        for stone in [false,true] {
+            let (mut s,mut w,_) = deep_armor_kit();
+            s.inventory[40] = None;
+            s.inventory[4] = None;
+            s.inventory[11] = Some(Item::new("iron_ingot", if stone {2} else {6}));
+            if stone {
+                s.inventory[0] = None;
+                s.inventory[8] = None;
+            } else {
+                s.inventory[37] = None;
+            }
+            let branch = s.feet().offset(0,4,1);
+            w.set(branch,"birch_log");
+            let scout = Json::obj().with("kind","scout").with("finishIronLoad",true)
+                .with("nearbyMatches",0).with("lookFor",vec!["iron_ore","deepslate_iron_ore"]);
+            let check = |s:&Snapshot,w:&GridWorld,n:&Json,history:&EventStore| {
+                let mut v = Survey::new(s,w);
+                v.fast_credits = true;
+                v.dig = true;
+                v.pinned = true;
+                v.can_cast = true;
+                v.conventional_fuel(n,history)
+            };
+            let mut history = EventStore::new("rebuild".into());
+            let enough = if stone {5} else {4};
+            for logs in u32::from(stone)..enough {
+                s.inventory[12] = (logs>0).then(||Item::new("birch_log",logs));
+                let step = check(&s,&w,&scout,&history).unwrap();
+                assert_eq!(step.get("observedAt"),Some(&Json::from(branch.arr())));
+                assert_eq!(step.b("armorTimber"),Some(true));
+                assert_eq!(step.b("noTerrainEdits"),Some(true));
+                history.push("mission_step_started",0,step.clone());
+                history.push("mission_step_verified",0,step);
+            }
+            s.inventory[12] = Some(Item::new("birch_log",enough));
+            assert!(check(&s,&w,&scout,&history).is_none());
+            // Even abundant coal cannot be used to craft a missing shield.
+            s.inventory[12] = Some(Item::new("coal",3));
+            let step = check(&s,&w,&scout,&history).unwrap();
+            assert!(check(&s,&w,&scout.clone().with("nearbyMatches",1),&history).is_none());
+            s.hurt_time=1;
+            assert!(check(&s,&w,&scout,&history).is_none());
+            s.hurt_time=0;
+            let mut wet = w.clone();
+            wet.set(branch.offset(0,-4,0),"water");
+            assert!(check(&s,&wet,&scout,&history).is_none());
+            for _ in 0..2 { history.push("mission_step_started",0,step.clone()); }
+            assert!(check(&s,&w,&scout,&history).is_none());
         }
     }
 
