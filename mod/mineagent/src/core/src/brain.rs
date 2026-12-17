@@ -1144,7 +1144,8 @@ impl Brain {
                 return Controls { active: true, ..Controls::idle() };
             } else if slot.is_some_and(|i| i != s.selected) {
                 return Controls { select: slot, active: true, ..Controls::idle() };
-            } else if !s.item(s.selected as usize).is_some_and(|it| inventory::food_value(&it.id).is_some()) {
+            } else if !s.item(s.selected as usize).is_some_and(|it| inventory::food_value(&it.id).is_some())
+                && !self.holding_emergency_ration(s) {
                 // Wait for the staged inventory swap before using the main hand.
                 return Controls { active: true, ..Controls::idle() };
             } else {

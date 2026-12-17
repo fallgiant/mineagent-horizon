@@ -91,7 +91,32 @@ impl Mission {
     }
 }
 
+// Rotten flesh can inflict Hunger. Keep it outside the normal food table.
+// At critical health, use it only if the carried stack can reach the
+// regeneration threshold, or starvation is imminent. Recheck each bite.
+fn emergency_ration(s: &Snapshot, args: &Json) -> Option<usize> {
+    if args.s("goal") != Some("dragon") || args.b("freshWorld") != Some(true)
+        || args.b("creditsRun") != Some(true) || !s.integrated || !s.in_world
+        || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+        || s.creative || s.dead || !s.on_ground || s.in_water || s.in_lava || s.on_fire
+        || s.gliding || s.vehicle.is_some() || s.screen_open || s.menu.is_some()
+        || s.hurt_time > 0 || s.damage_taken > 0. || !(s.health > 0. && s.health <= 4.)
+        || s.food >= 18 || (s.food > 5 && s.food + 4 * s.count("rotten_flesh").min(5) < 18)
+        || s.players.iter().any(|(id,_)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        || s.entities.iter().any(|e| e.is_player || e.short_kind()=="player"
+            || e.alive && (e.hostile || e.fuse_lit || e.targeting_me || matches!(e.short_kind(),"arrow"|"trident"))
+            && (!e.pos.is_finite() || e.pos.distance_sqr(s.pos)<256.))
+        || s.inventory.iter().flatten().any(|i| i.count>0 && i.short()!="chicken" && inventory::food_value(&i.id).is_some())
+    { return None; }
+    (0..36).find(|&i| s.item(i).is_some_and(|it| it.short()=="rotten_flesh" && it.count>0))
+}
+
 impl Brain {
+    pub(super) fn holding_emergency_ration(&self, s: &Snapshot) -> bool {
+        self.mission.as_ref().is_some_and(|m| m.phase=="emergency_ration"
+            && emergency_ration(s,&m.args).is_some() && s.held().is_some_and(|i| i.short()=="rotten_flesh"))
+    }
+
     fn urgent_meal(&mut self, s: &Snapshot, w: &dyn BlockView, args: &Json) {
         // A full bar from chicken preserves the steak for the next descent.
         // Keep normal emergency eating if no such complete meal is available.
@@ -724,6 +749,18 @@ impl Brain {
         m.safe_ticks = 0;
         m.step_deadline = 0;
         m.observed = None;
+        if self.campaign.is_some() && !self.campaign_work_unsafe(s) && !s.using_item
+            && self.pending_inventory.is_empty() && self.eating.is_none()
+            && let Some(slot)=emergency_ration(s,&m.args)
+            && !self.events.events.iter().rev().take_while(|e| s.millis.saturating_sub(e.at_ms) < 60_000)
+                .any(|e| e.kind == "eat_failed")
+            && !Combat::exposed_to_bow(s,w)
+        {
+            self.begin_meal(s,slot);
+            m.phase="emergency_ration";
+            m.next_check=s.millis+500;
+            return None;
+        }
         let urgent = s.food <= 14 && m.args.s("goal") != Some("food");
         if urgent
             && !Combat::exposed_to_bow(s, w)
@@ -1186,6 +1223,37 @@ fn worksite(s: &Snapshot, w: &dyn BlockView, tool: &str, args: &Json) -> Option<
 mod tests {
     use super::*;
     use crate::sim::{GridWorld, Sim};
+
+    #[test]
+    fn critical_ration_is_scoped_and_rechecked_for_each_bite() {
+        let mut sim=Sim::new(GridWorld::flat(),Vec3::new(0.5,64.,0.5));
+        sim.give(13,"rotten_flesh",2);
+        let args=Json::obj().with("goal","dragon").with("freshWorld",true).with("creditsRun",true);
+        let mut s=sim.snapshot();
+        s.integrated=true;
+        s.food=10;
+        s.health=3.;
+        assert_eq!(emergency_ration(&s,&args),Some(13));
+        assert_eq!(emergency_ration(&s,&Json::obj()),None);
+        let mut b=Brain::new("trial","epoch".into());
+        assert!(b.call("player.eat",&Json::obj(),&s,&sim.world).get("error").is_some());
+        s.inventory[13].as_mut().unwrap().count=1;
+        assert_eq!(emergency_ration(&s,&args),None);
+        s.food=14;
+        assert_eq!(emergency_ration(&s,&args),Some(13));
+        for case in 0..6 {
+            let mut r=s.clone();
+            match case {
+                0=>r.food=18,
+                1=>r.health=10.,
+                2=>r.inventory[5]=Some(crate::snapshot::Item::new("bread",1)),
+                3=>r.integrated=false,
+                4=>r.hurt_time=3,
+                _=>r.entities.push(crate::snapshot::EntityInfo {alive:true,hostile:true,pos:r.pos,..Default::default()}),
+            }
+            assert_eq!(emergency_ration(&r,&args),None,"{case}");
+        }
+    }
 
     #[test]
     fn urgent_meal_preserves_the_probe_only_when_it_still_fills_the_bar() {
