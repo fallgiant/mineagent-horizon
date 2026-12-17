@@ -117,6 +117,13 @@ class Approach(unittest.TestCase):
             self.assertGreater(proof["entrySeconds"], proof["ignitionSeconds"])
             self.assertGreater(proof["sampledTravel"], qa.CASES[case][0]-3)
 
+    def test_late_cast_rejects_fire_above_existing_plant(self):
+        cells = {p: "short_grass" for p in qa.LIP}
+        x, y, z = qa.LIP[0]
+        cells[x, y+1, z] = "fire"
+        with self.assertRaisesRegex(RuntimeError, "Fire on the supplied late bank"):
+            qa.scene("late", cells)
+
     def test_late_cast_rejects_wrong_budget_permissions_or_acquisition(self):
         self.assertEqual(len(qa.DEEP), 22)
         self.assertEqual(sum((v+63)//64 for v in qa.LATE_KIT.values()), 31)

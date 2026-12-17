@@ -7,6 +7,8 @@ The only campaign instruction is a credits goal with ordinary survival permissio
 No supplied destinations, clicks, movement, gear changes or commands after setup.
 --case late starts with a diamond pick, three obsidian and zero remaining
 lake scouting legs. Its two-layer pool supports only the front centre pair.
+Random ticks are off for that case to isolate the fixed grassy rim from
+lava ignition. Scheduled fluid updates and fire damage remain enabled.
 """
 import argparse
 import math
@@ -21,6 +23,7 @@ if __name__ == "__main__":
     os.environ["MQ_INSTANCE"] = "mineagent-lab-2"
 
 import edge_cast_lab as edge
+from expedition import random_tick_speed
 from edge_cast_lab import NAME, lab, field, field_lab, mq, stair, check, emit
 
 KIT = {k: v for k, v in edge.KIT.items() if k not in ("dirt", "iron_shovel")}
@@ -114,6 +117,8 @@ def scene(case, cells):
     if case == "late":
         # Count the surface sources independently so the second layer
         # cannot be mistaken for additional casting progress.
+        fire = edge.select(cells, "fire") | edge.select(cells, "soul_fire")
+        check(not fire, ("Fire on the supplied late bank", sorted(fire)))
         sources = set(row["lava"])
         row.update(lava=sorted(sources-DEEP), deepLava=sorted(sources & DEEP),
                    plants=[cells.get(p, "air") for p in LIP])
@@ -168,6 +173,13 @@ def layout(case):
 def setup(proc, epoch, case):
     field_lab.session(proc, epoch)
     field.reset()
+    if case == "late":
+        # This is a disposable copy. Keep scheduled fluid ticks and damage
+        # active throughout, but remove the lottery of igniting the fixture
+        # while the series-15 pack is supplied. Never extinguish live fire.
+        field.cmd("gamerule minecraft:random_tick_speed 0")
+        check(random_tick_speed() == 0, "Failed to isolate random lava ignition")
+        emit("fixture_rule", case=case, randomTickSpeed=0)
     for a, b, material in layout(case):
         field.cmd(f"fill {field.xyz(edge.box(0, a, b))} {material}")
     x, y, z = start(case)
@@ -355,7 +367,7 @@ def verify_late(walk, frames, events):
               for r in walk[:-1]), "Deep bank disturbed before compact cast")
     dry = next((r for r in frames[frames.index(walk[-1]):] if r["plants"] == ["air"]*2), None)
     check(dry and not dry["water"] and not dry["cooled"], "No dry trim receipt")
-    return dict(surveyBudget=0, deepSources=len(DEEP), originalObsidian=3,
+    return dict(surveyBudget=0, randomTickSpeed=0, deepSources=len(DEEP), originalObsidian=3,
                 lateLaunch=first_cast, trimSeconds=dry["seconds"])
 
 

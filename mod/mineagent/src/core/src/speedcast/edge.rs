@@ -54,8 +54,17 @@ impl Rim {
     fn inspect(self, s: &Snapshot, w: &dyn BlockView) -> Result<Plan, &'static str> {
         let mut trim = Vec::new();
         for x in 0..4 {
-            if !source(w, self.p(x, 0, 0), false) || !self.dry(w, x, -1) {
-                return Err("sourceOrShore");
+            if !source(w, self.p(x, 0, 0), false) {
+                return Err("rimSource");
+            }
+            if !self.dry(w, x, -1) {
+                return Err(if w.block(self.p(x, 2, -1)).is_some_and(|b| {
+                    matches!(b.id.as_str(), "fire" | "soul_fire")
+                }) {
+                    "shoreFire"
+                } else {
+                    "shoreClearance"
+                });
             }
             if (1..=2).contains(&x)
                 && (!bank(w, self.p(x, -1, 0)) || !source(w, self.p(x, 0, 1), false))
@@ -1379,6 +1388,20 @@ mod tests {
                 assert!(preview(&s, &sim.world).is_err());
             });
         }
+    }
+
+    #[test]
+    fn fire_over_intact_grass_invalidates_an_earlier_bank_preview() {
+        let (r, mut sim) = fixture((0, 1));
+        let lip = r.p(1, 1, -1);
+        sim.world.set(lip, "short_grass");
+        sim.world.set(r.p(2, 1, -1), "short_grass");
+        let s = snapshot(&sim);
+        let initial = hint(&s, &sim.world).unwrap()
+            .with("allowPlace", true).with("allowBreak", true);
+        sim.world.set(lip.up(), "fire");
+        assert_eq!(preview(&s, &sim.world).err(), Some("shoreFire"));
+        assert!(Run::start(&s, &sim.world, &initial).is_none());
     }
 
     #[test]
