@@ -1652,7 +1652,8 @@ impl Brain {
                             }
                             step
                         } else {
-                            can_light.then(|| crate::portal::next(s, w)).flatten()
+                            can_light.then(|| crate::portal::next(s, w)
+                                .or_else(|| crate::portal::terrace(s, w, &stage))).flatten()
                         };
                         if can_light && build.is_none() && c.portal_alcove.start(s, w, &stage) {
                             c.phase = "clearing_portal_roof";

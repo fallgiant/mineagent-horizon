@@ -112,14 +112,32 @@ impl Site {
     }
 
     fn blueprint(self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        self.plan(s, w, false)
+    }
+
+    fn plan(self, s: &Snapshot, w: &dyn BlockView, terrace: bool) -> Option<Step> {
         if !self.aperture(s, w) {
             return None;
         }
+        let mut fill = Vec::new();
         // Solid foundation, access from the front, clear stair headroom.
         for x in 0..4 {
             for z in -1..=1 {
                 let p = self.at(x, 0, z);
-                if !safe_floor(w, p.down()) {
+                let mut floor = p.down();
+                while !safe_floor(w, floor) {
+                    // Only shallow air over known solid ground. Never span a
+                    // hole, cover water or replace a hillside block.
+                    if !terrace || p.y - floor.y > 2 || fill.len() >= 16
+                        || !clear(w, floor) || occupied(s, floor)
+                        || [(1,0),(-1,0),(0,1),(0,-1)].into_iter().any(|(dx,dz)|
+                            w.block(floor.offset(dx,0,dz)).is_none_or(|b|
+                                b.dangerous || b.fluid != crate::blocks::Fluid::None))
+                    { return None; }
+                    fill.push(floor);
+                    floor = floor.down();
+                }
+                if terrace && w.block(floor).is_none_or(|b| b.fluid != crate::blocks::Fluid::None) {
                     return None;
                 }
                 if z < 0 && !(clear(w, p) && clear(w, p.up())) {
@@ -136,13 +154,20 @@ impl Site {
             }
         }
         let mut rows = Vec::new();
+        let max_stock = 9 + fill.len() as u32;
         let mut stock = s
             .inventory
             .iter()
             .take(36)
             .flatten()
             .filter(|i| is_throwaway(&i.id))
-            .flat_map(|i| std::iter::repeat_n(i.id.as_str(), i.count.min(9) as usize));
+            .flat_map(|i| std::iter::repeat_n(i.id.as_str(), i.count.min(max_stock) as usize));
+        // The builder also sorts by height, confirming every foundation
+        // placement before starting either the stair or the frame.
+        fill.sort_by_key(|p| p.y);
+        for p in fill {
+            rows.push(coords(p).with("block", stock.next()?));
+        }
         for (x, y, z) in SUPPORTS {
             let p = self.at(x, y, z);
             if safe_floor(w, p) {
@@ -163,6 +188,45 @@ impl Site {
         let b = Builder::start("baritone.build", &args, s, w).ok()?;
         (!b.finished()).then(|| ("baritone.build".into(), args))
     }
+}
+
+// A few blocks of relief can invalidate every flat 4x3 site on a hill.
+// Allow the player to stand on the access row and level a nearby slope
+// only during fresh, funded, solo credits runs. Never bypass a known frame.
+pub(crate) fn terrace(s: &Snapshot, w: &dyn BlockView, stage: &Json) -> Option<Step> {
+    let f = s.feet();
+    if stage.s("goal") != Some("credits") || stage.b("freshWorld") != Some(true)
+        || stage.b("allowPlace") == Some(false) || stage.b("explore") == Some(false)
+        || !s.integrated || !s.in_world || !s.on_ground || s.dead || s.creative || s.screen_open
+        || s.menu.is_some() || s.using_item || s.vehicle.is_some() || s.in_water || s.in_lava
+        || s.gliding || s.on_fire || s.health < 16. || s.food < 12 || s.damage_taken > 0.
+        || s.hurt_time > 0 || !s.pos.is_finite() || f.y < 48 || !safe_floor(w, f.down())
+        || !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+        || s.players.iter().any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        || s.entities.iter().any(|e| e.is_player || e.short_kind() == "player"
+            || e.alive && (e.hostile || e.targeting_me || e.fuse_lit) && e.pos.distance_sqr(s.pos) < 144.)
+        || s.count("obsidian") < 10 || crate::speedcast::igniter(s).is_none()
+    {
+        return None;
+    }
+    let mut best = None;
+    let mut cost = usize::MAX;
+    for d in [1, 2] {
+        for (a, b) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            for shift in [1, 2, 0, 3] {
+                let base = f.offset(-a * shift - b * d, 0, -b * shift + a * d);
+                let site = Site { base, axis: (a, b) };
+                if let Some(step) = site.plan(s, w, true) {
+                    let count = step.1.get("cells")?.as_array()?.len();
+                    if count < cost {
+                        cost = count;
+                        best = Some(step);
+                    }
+                }
+            }
+        }
+    }
+    best
 }
 
 fn occupied(s: &Snapshot, p: BlockPos) -> bool {
@@ -393,6 +457,47 @@ mod tests {
         sim.world.ground = 30;
         assert!(next(&sim.snapshot(), &sim.world).is_none());
     }
+    #[test]
+    fn hillside_terrace_uses_supported_air_only_and_budgets_the_whole_frame() {
+        let stage = Json::obj().with("goal", "credits").with("freshWorld", true);
+        for axis in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+            let mut sim = equipped();
+            sim.give(1, "cobblestone", 19);
+            sim.world.ground = 50;
+            let site = Site {
+                base: sim.pos.block().offset(-axis.0 * 3 - axis.1, 0, -axis.1 * 3 + axis.0),
+                axis,
+            };
+            // Replay the mine-exit slope, including one natural bottom
+            // corner and eleven air cells above the uneven dirt floor.
+            for (x, depths) in [[2,2,2], [1,1,2], [0,0,1], [0,0,0]].into_iter().enumerate() {
+                for (z, depth) in depths.into_iter().enumerate() {
+                    sim.world.set(site.at(x as i32, -1-depth, z as i32 - 1), "dirt");
+                }
+            }
+            sim.world.set(site.at(3, 0, 0), "grass_block");
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            s.food = 15;
+            assert!(next(&s, &sim.world).is_none());
+            let (tool, args) = terrace(&s, &sim.world, &stage).unwrap();
+            assert_eq!(tool, "baritone.build");
+            let rows = args.get("cells").unwrap().as_array().unwrap();
+            assert_eq!(rows.len(), 29);
+            assert_eq!(rows.iter().filter(|r| r.i("y").unwrap() < 64).count(), 11);
+            assert_eq!(rows.iter().filter(|r| r.s("block") == Some("obsidian")).count(), 10);
+            assert!(rows.iter().all(|r| r.get("replace").is_none()));
+            assert!(terrace(&s, &sim.world, &stage.clone().with("allowPlace", false)).is_none());
+            s.inventory[1].as_mut().unwrap().count = 18;
+            assert!(terrace(&s, &sim.world, &stage).is_none());
+            s.inventory[1].as_mut().unwrap().count = 19;
+            for hazard in ["air", "gravel", "water", "lava"] {
+                sim.world.set(site.at(0, -3, 0), hazard);
+                assert!(terrace(&s, &sim.world, &stage).is_none(), "{hazard}");
+            }
+        }
+    }
+
     #[test]
     fn resumes_a_partially_built_rim_with_mixed_stock() {
         let mut sim = equipped();
