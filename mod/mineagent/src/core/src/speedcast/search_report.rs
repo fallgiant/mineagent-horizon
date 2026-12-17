@@ -26,6 +26,9 @@ pub(super) struct Scan {
     pub suppressed: usize,
     pub horizon: bool,
     pub horizon_cut: bool,
+    pub horizon_columns: usize,
+    pub horizon_thin: usize,
+    pub horizon_range_sq: i32,
     pub capped: bool,
     pub reads: usize,
     pub denied: bool,
@@ -127,6 +130,9 @@ impl Totals {
                 .with("readDenied", scan.denied)
                 .with("horizon", scan.horizon)
                 .with("horizonBudgetStop", scan.horizon_cut)
+                .with("horizonColumns", scan.horizon_columns)
+                .with("horizonThin", scan.horizon_thin)
+                .with("horizonRange", (scan.horizon_range_sq as f64).sqrt())
                 .with("candidateLimit", scan.capped)
                 .with("bank", result.map(|r| r.0.arr())),
         );

@@ -666,7 +666,10 @@ impl Speedcast {
 
 // The SDK exposes no numeric light map. A visible flame is useful as a
 // bearing, but never sufficient evidence on its own (e.g. burning trees).
-fn leads(s: &Snapshot, w: &dyn BlockView, water: bool) -> Vec<BlockPos> {
+fn leads(s: &Snapshot, w: &dyn BlockView, water: bool) -> (Vec<BlockPos>, Option<i32>) {
+    // Estimate a likely surface from already-paid local columns. Never
+    // infer a source from it. Only the outer scan uses this prediction.
+    let mut elevations = [0u16; 10];
     let f = s.feet();
     let mut fluids = vec![];
     let mut fire = vec![];
@@ -685,6 +688,9 @@ fn leads(s: &Snapshot, w: &dyn BlockView, water: bool) -> Vec<BlockPos> {
             let Some(p) = surface(w, f.offset(dx, -1, dz), water, depth) else {
                 continue;
             };
+            if !water && let Some(count) = elevations.get_mut((f.y - p.y) as usize) {
+                *count += 1;
+            }
             if source(w, p, water) {
                 fluids.push(p);
             } else if !water
@@ -708,7 +714,12 @@ fn leads(s: &Snapshot, w: &dyn BlockView, water: bool) -> Vec<BlockPos> {
     }
     fluids.sort_by_key(|p| p.dist_sqr(f));
     fluids.dedup();
-    fluids
+    // Require at least one eighth of the 797 local columns to agree.
+    let level = elevations.into_iter().enumerate()
+        .filter(|&(_, count)| count >= 100)
+        .max_by_key(|&(_, count)| count)
+        .map(|(depth, _)| f.y - depth as i32);
+    (fluids, level)
 }
 
 #[cfg(test)]
@@ -787,7 +798,7 @@ fn survey(
     let w = &Survey::new(world, LIMIT);
     let mut stats = Scan::default();
     let mut compact_probes = if purpose == Purpose::CastOrCool || purpose == Purpose::CastFrame && edge::stocked(s) { 2 } else { 0 };
-    let mut nearby = leads(s, w, water);
+    let (mut nearby, level) = leads(s, w, water);
     // Share the ordinary scan budget, failed-bank exclusions and full dry
     // route checks. A remembered point can fill gaps between survey rays.
     if let Some(sights) = recalled {
@@ -828,7 +839,7 @@ fn survey(
             stats.horizon_cut = true;
         } else {
             stats.horizon = true;
-            let distant = horizon(s, w, purpose, &mut stats);
+            let distant = horizon(s, w, purpose, level, &mut stats);
             result = route(s, w, purpose, distant, failed, &mut compact_probes, &mut stats);
         }
     }
@@ -843,7 +854,7 @@ fn survey(
 // quarter of all reads for route validation. Source observations still
 // need a clear eye ray. At grazing angles only the back of a pool is
 // visible, so include its far edge among the candidate sight lines.
-fn horizon(s: &Snapshot, w: &Survey<'_>, purpose: Purpose, stats: &mut Scan) -> Vec<BlockPos> {
+fn horizon(s: &Snapshot, w: &Survey<'_>, purpose: Purpose, level: Option<i32>, stats: &mut Scan) -> Vec<BlockPos> {
     let water = purpose == Purpose::FillBucket;
     // A three-wide pool between four-block grid lines can supply a whole
     // frame from its long bank. Keep the same read cap for both lava routes.
@@ -851,6 +862,12 @@ fn horizon(s: &Snapshot, w: &Survey<'_>, purpose: Purpose, stats: &mut Scan) -> 
     let f = s.feet();
     let mut leads = Vec::new();
     let mut seen = HashSet::new();
+    // The lava annulus has 1876 columns (1880 staggered). From a Y71
+    // ridge above Y63, eight reads each exhausted the budget at ring 39.
+    // Keep full nearby profiles until we must reserve one read per later
+    // column. If even that cannot fit, preserve every other ring instead.
+    let mut remaining = 1880usize;
+    let sparse = level.is_some() && w.seen.borrow().len() + remaining > LIMIT - 3000;
     for radius in (24..=80).step_by(stride).chain((!water).then_some(80)) {
         // Vary the lateral offset across cooling rings. Aligned probes
         // miss an entire two-wide channel between multiples of three.
@@ -871,6 +888,22 @@ fn horizon(s: &Snapshot, w: &Survey<'_>, purpose: Purpose, stats: &mut Scan) -> 
                 let dz = b * radius - a * side;
                 if !(32 * 32 + 1..=80 * 80).contains(&(dx * dx + dz * dz)) {
                     continue;
+                }
+                remaining = remaining.saturating_sub(1);
+                let thin = level.filter(|_| w.seen.borrow().len() + remaining + 9 > LIMIT - 3000);
+                if thin.is_some() && sparse && radius % 6 != 0 && radius != 80 {
+                    continue;
+                }
+                stats.horizon_columns += 1;
+                stats.horizon_range_sq = stats.horizon_range_sq.max(dx * dx + dz * dz);
+                if let Some(y) = thin {
+                    stats.horizon_thin += 1;
+                    let sample = BlockPos::new(f.x + dx, y, f.z + dz);
+                    if !source(w, sample, false) {
+                        continue;
+                    }
+                    // A buried source, unloaded interval or overhang
+                    // cannot become a lead through a one-height probe.
                 }
                 let Some(p) = surface(w, f.offset(dx, -1, dz), water, 8) else {
                     continue;
@@ -1769,7 +1802,7 @@ mod tests {
         }
         let s = sim.snapshot();
         let world = Survey::new(&sim.world, LIMIT);
-        assert!(leads(&s, &world, false).is_empty());
+        assert!(leads(&s, &world, false).0.is_empty());
         let inner = world.seen.borrow().len();
         let seeds = valley_infill(&s, &world);
         assert!(seeds.iter().any(|&p| visible(&s, &world, p)));
@@ -1795,7 +1828,7 @@ mod tests {
         pond(&mut sim.world, (1, 0), 24, "lava");
         let s = sim.snapshot();
         let world = Survey::new(&sim.world, LIMIT);
-        assert!(leads(&s, &world, false).is_empty());
+        assert!(leads(&s, &world, false).0.is_empty());
         let inner = world.seen.borrow().len();
         let seeds = valley_infill(&s, &world);
         assert!(seeds.contains(&BlockPos::new(24, 63, 0)));
@@ -1804,16 +1837,54 @@ mod tests {
     }
 
     #[test]
+    fn outer_valley_probes_keep_visible_pools_and_recheck_the_whole_column() {
+        for d in DIR {
+            let mut sim = prep();
+            sim.pos.y = 71.;
+            sim.world.set(BlockPos::new(0, 70, 0), "stone");
+            pond(&mut sim.world, d, 71, "lava");
+            let s = sim.snapshot();
+            let probe = |world: &GridWorld, adaptive: bool| {
+                let w = Survey::new(world, LIMIT);
+                let (near, level) = leads(&s, &w, false);
+                assert!(near.is_empty());
+                assert_eq!(level, Some(63));
+                let mut stats = Scan::default();
+                let seeds = horizon(&s, &w, Purpose::CastFrame, level.filter(|_| adaptive), &mut stats);
+                assert!(!w.denied.get());
+                if adaptive {
+                    assert!(stats.horizon_thin > 0 && stats.horizon_range_sq >= 71 * 71);
+                } else {
+                    assert!(stats.horizon_cut && stats.horizon_range_sq < 71 * 71);
+                }
+                assert!(w.seen.borrow().len() <= LIMIT - 3000 + 9);
+                seeds
+            };
+            assert!(probe(&sim.world, false).is_empty());
+            let seeds = probe(&sim.world, true);
+            assert!(seeds.iter().any(|&p| visible(&s, &sim.world, p)), "{d:?}");
+            // Even a visible source does not authorize a drop from a pillar.
+            assert!(approach_bank(&s, &sim.world).is_none());
+            for z in 71..76 {
+                for x in -2..=2 {
+                    sim.world.set(BlockPos::new(d.0*z+d.1*x, 67, d.1*z-d.0*x), "stone");
+                }
+            }
+            assert!(probe(&sim.world, true).is_empty());
+        }
+    }
+
+    #[test]
     fn downhill_lava_probe_keeps_outer_sweep_and_route_reserve() {
         let mut sim = prep();
         sim.pos.y = 90.;
         let s = sim.snapshot();
         let world = Survey::new(&sim.world, LIMIT);
-        assert!(leads(&s, &world, false).is_empty());
+        assert!(leads(&s, &world, false).0.is_empty());
         let inner = world.seen.borrow().len();
         assert_eq!(inner, 797 * 9 + 80 * 9);
         assert!(inner <= LIMIT - 4000);
-        assert!(horizon(&s, &world, Purpose::CastFrame, &mut Scan::default()).is_empty());
+        assert!(horizon(&s, &world, Purpose::CastFrame, None, &mut Scan::default()).is_empty());
         let total = world.seen.borrow().len();
         assert!(total > inner && total <= LIMIT - 3000);
     }
