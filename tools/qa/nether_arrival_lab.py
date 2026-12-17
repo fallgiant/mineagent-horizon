@@ -60,7 +60,7 @@ def inspect(cells,sign):
     return len(missing)
 
 
-def audit(cursors,transitions):
+def audit(cursors,transitions, *, itinerary=((NETHER, OVER),)):
     for stream,cursor in cursors.items():
         page=mq.ctl(stream,"--since",cursor)
         for event in page["events"]:
@@ -75,8 +75,9 @@ def audit(cursors,transitions):
                 if kind=="screen":
                     check(event["to"] not in ("gamemode-switcher","creative"),"Unexpected menu")
                 if kind=="dimension":
-                    check(not transitions and event["from"]==NETHER and event["to"]==OVER,
-                          "Not one natural return")
+                    check(len(transitions) < len(itinerary)
+                          and (event["from"], event["to"]) == itinerary[len(transitions)],
+                          "Unexpected dimension transition")
                     transitions.append(cursor)
         check(page["last"]==cursor,"Truncated history")
         cursors[stream]=cursor
