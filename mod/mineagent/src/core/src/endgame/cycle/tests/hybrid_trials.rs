@@ -409,3 +409,33 @@ fn missing_crystal_alone_does_not_expand_the_draw_budget() {
         assert_eq!(c.hybrid.report().i("observedLosses"), Some(0), "{veto}");
     }
 }
+
+#[test]
+fn short_kit_can_use_a_late_first_approach_without_holding_the_arena() {
+    for veto in ["none", "late", "meal", "bed", "injured"] {
+        let (mut c, mut s, w, _) = late();
+        let stage = Json::obj().with("goal", "credits").with("freshWorld", true);
+        s.fleet_lab = false;
+        s.inventory[2..5].fill(None);
+        s.inventory[6] = Some(Item::new("arrow", 10));
+        s.inventory[7] = Some(Item::new("cooked_beef", 1));
+        match veto {
+            "meal" => s.inventory[7] = None,
+            "bed" => s.inventory[1] = None,
+            "injured" => s.health = 15.,
+            _ => {}
+        }
+        s.tick = 2501;
+        c.observe(&s, &w);
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert!(!c.extended && !c.staging(&s) && !c.hybrid.drawing());
+        assert_eq!(c.late_watch.is_some(), matches!(veto, "none" | "late"));
+        s.tick = if veto == "late" { 4901 } else { 3400 };
+        s.dragon_phase = Some(2);
+        s.pos = Vec3::new(9.5, 64., 0.5);
+        c.observe(&s, &w);
+        assert!(c.tick(&s, &w, &stage).is_none());
+        assert_eq!(c.approach(&s, &w).is_some(), veto == "none", "{veto}");
+        assert_eq!(c.late_started, veto == "none");
+    }
+}

@@ -1343,7 +1343,7 @@ impl Cycle {
         }
         if self.start.is_none() {
             let waited = s.tick.saturating_sub(self.arrived.unwrap_or(staging));
-            if waited > 2400 && !self.extended && self.arrived.is_some() {
+            if waited > 2400 && !self.extended && self.late_watch.is_none() && self.arrived.is_some() {
                 let meals: u32 = s
                     .inventory
                     .iter()
@@ -1366,14 +1366,22 @@ impl Cycle {
                 // after normal fallback began. Release all staging on time.
                 // While conventional combat runs, allow the normal arena
                 // poll to see one still-unattempted landing for up to 120s.
-                if self.late_watch.is_none() && self.extended && waited <= 7200
+                // A small survival kit cannot fund a second waiting orbit.
+                // Release the arena immediately, but let its regular planning
+                // poll take an unattempted first approach for the next 120s.
+                let until = if self.extended { 7200 } else { 4800 };
+                if self.late_watch.is_none() && waited <= until
+                    && (self.extended || s.health >= 17. && s.food >= 16
+                        && s.inventory.iter().take(36).flatten().filter(|i| colored_bed(i)).take(2).count() == 2
+                        && s.inventory.iter().take(36).flatten().any(|i| i.count > 0
+                            && inventory::food_value(&i.id).is_some_and(|(n, _)| n >= 5)))
                     && self.descent.is_none() && !self.perched && self.site.is_none()
                     && self.uses == 0 && self.placed == 0 && self.walks == 0
                     && matches!(s.dragon_phase, Some(0 | 1))
                     && let Some((h,n)) = parts(s) && h.health == n.health
                     && let Some(at) = self.arrived
                 {
-                    self.late_watch = Some((at.saturating_add(7200), h.id));
+                    self.late_watch = Some((at.saturating_add(until), h.id));
                 }
                 if let Some((until, _)) = self.late_watch
                     && s.tick <= until && !self.perched && self.descent.is_none()

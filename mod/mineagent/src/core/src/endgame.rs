@@ -758,6 +758,48 @@ fn island_ramp(ctx: &crate::path::PathContext, start: BlockPos, cuts: u32) -> Op
     None
 }
 
+// A tongue of the main island may touch the side of the 5x5 spawn pad
+// even when the line west crosses a void. The coarse cliff survey skips
+// z=±3. Prefer walking onto a confirmed westward shelf to spending the
+// last building blocks, including the pair needed for a raised bed cycle.
+fn pad_side(s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+    let f = s.feet();
+    if !(98..=102).contains(&f.x) || f.z.abs() > 2 || f.y != 49 {
+        return None;
+    }
+    for side in [-3, 3] {
+        for rise in [0, 1, -1] {
+            let entry = BlockPos::new(98, f.y + rise, side);
+            if !(0..=2).all(|i| {
+                let p = entry.offset(-i, 0, 0);
+                w.block(p.down()).is_some_and(|b| b.id == "end_stone")
+                    && dry(w, p)
+                    && island_headroom(w, p)
+                    && !s
+                        .entities
+                        .iter()
+                        .any(|e| e.alive && e.hostile && e.pos.distance_sqr(p.center()) < 36.)
+            }) {
+                continue;
+            }
+            if let Some(step) = checked_leg(s, w, entry, false, |path| {
+                path.moves.len() <= 8
+                    && path.moves.iter().all(|m| {
+                        w.block(m.to.down())
+                            .is_some_and(|b| matches!(b.id.as_str(), "obsidian" | "end_stone"))
+                            && !s.entities.iter().any(|e| {
+                                e.alive && e.hostile && e.pos.distance_sqr(m.to.center()) < 36.
+                            })
+                    })
+            }) {
+                return Some(step);
+            }
+            break;
+        }
+    }
+    None
+}
+
 /// The End entrance may be a suspended obsidian pad or a pocket buried in
 /// end stone. Never start a partial bridge with no known, affordable landing.
 fn island_landing(s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
@@ -780,6 +822,9 @@ fn island_landing(s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> 
     }
     if !s.on_ground {
         return Some(observe());
+    }
+    if floor.id == "obsidian" && let Some(step) = pad_side(s,w) {
+        return Some(step);
     }
     let place = plan.b("allowPlace") == Some(true);
     let cuts = s.inventory.iter().take(36).flatten()
@@ -1008,6 +1053,23 @@ impl Endgame {
 
     fn crystal_budget(&self, s: &Snapshot, w: &dyn BlockView, e: &crate::snapshot::EntityInfo) -> bool {
         let attempts = self.shots.get(&e.uuid).copied().unwrap_or(0);
+        // Two repeats consumed the eighth and tenth shots before either
+        // cage in the ground iron trial. Protect one first shot for each
+        // still observed, untried tower, including out-of-angle cages.
+        // Recount from the current frame so lost targets cannot hold ammo.
+        if attempts > 0 {
+            let stock = crate::progression::ammo(s);
+            if stock <= 10 && s.entities.iter().filter(|other| {
+                other.id != e.id && other.alive && other.short_kind() == "end_crystal"
+                    && !other.uuid.is_empty() && !self.shots.contains_key(&other.uuid)
+                    && other.pos.is_finite() && other.pos.distance_sqr(s.pos) <= 80. * 80.
+                    && w.block(other.pos.block().down()).is_some_and(|b| b.id == "bedrock")
+                    && !s.entities.iter().any(|p| (p.is_player || p.tamed || p.custom_named)
+                        && p.pos.distance_sqr(other.pos) < 14. * 14.)
+            }).take(stock as usize).count() == stock as usize {
+                return false;
+            }
+        }
         if attempts < 3 { return true; }
         // A tall spike can survive three nominally clear trajectories and
         // heal the entire fight. Spend at most two spare arrows on changed
@@ -4061,6 +4123,31 @@ mod tests {
     }
 
     #[test]
+    fn short_kit_walks_the_unsampled_pad_side_before_spending_any_blocks() {
+        for side in [-3, 3] {
+            let mut w = GridWorld::flat();
+            w.ground = 0;
+            let mut s = player("the_end");
+            s.pos = Vec3::new(100.5, 49., 0.5);
+            s.inventory = vec![Some(Item::new("cobblestone", 2)), Some(Item::new("bread", 1)),
+                Some(Item::new("arrow", 10)), Some(Item::new("red_bed", 1))];
+            for x in 98..=102 {
+                for z in -2..=2 { w.set(BlockPos::new(x, 48, z), "obsidian"); }
+            }
+            for x in 84..=98 { w.set(BlockPos::new(x, 48, side), "end_stone"); }
+            let plan = hint("observe").with("allowPlace", true).with("allowBreak",true);
+            let (tool,a) = island_landing(&s,&w,&plan).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!((a.i("x"),a.i("z")), (Some(98), Some(side as i64)));
+            assert_eq!(a.b("allowPlace"),Some(false));
+            assert_eq!(a.b("allowBreak"),Some(false));
+            assert_eq!(a.b("allowParkour"),Some(false));
+            w.set(BlockPos::new(97,48,side),"air");
+            assert!(pad_side(&s,&w).is_none());
+        }
+    }
+
+    #[test]
     fn crosses_long_level_gap() {
         let mut w = GridWorld::flat();
         w.ground = 0;
@@ -4125,6 +4212,36 @@ mod tests {
         w.set(cap,"bedrock");
         w.set(cap.up(),"fire");
         w
+    }
+
+    #[test]
+    fn last_two_arrows_are_available_for_the_two_untried_cages() {
+        let mut w = GridWorld::flat();
+        let mut s = player("the_end");
+        s.inventory = vec![Some(Item::new("bow", 1)), Some(Item::new("arrow", 2))];
+        let mut policy = Endgame::default();
+        for (id, cap) in [(253, BlockPos::new(-32, 97, 24)),
+                          (257, BlockPos::new(12, 79, 39)), (262, BlockPos::new(-13, 82, -40))] {
+            let mut e = mob("end_crystal", id);
+            w.set(cap, "bedrock");
+            e.pos = cap.up().bottom_center();
+            s.entities.push(e);
+        }
+        policy.shots.insert("253".into(), 1);
+        let retry = |s: &Snapshot| policy.crystal_budget(s, &w, &s.entities[0]);
+        assert!(!retry(&s));
+        for cage in &s.entities[1..] {
+            assert!(policy.crystal_budget(&s, &w, cage));
+        }
+        s.inventory[1] = Some(Item::new("arrow", 3));
+        assert!(retry(&s));
+        s.inventory[1] = Some(Item::new("arrow", 2));
+        s.entities[1].alive = false;
+        assert!(retry(&s));
+        s.inventory[1] = Some(Item::new("arrow", 1));
+        assert!(!retry(&s));
+        s.entities.pop();
+        assert!(retry(&s));
     }
 
     #[test]
