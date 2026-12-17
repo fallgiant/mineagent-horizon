@@ -1050,15 +1050,49 @@ impl Brain {
                 self.event("combat_consent_lost",target.to_json());
             }
         }
-        if let Some(c)=self.mission_escape(s,world){return c;}
+        let escape = self.mission_escape(s, world);
+        // A draw may begin during a bite, or an arrow may arrive after
+        // the shooter disappears. Preserve the actual food receipt and
+        // keep the same job across the escape. Never convert a pending
+        // meal into a stationary Use while an archer has a shot.
+        let pending_bite = self.eating.is_some_and(|(_, before, _)| s.food <= before)
+            && (self.mission.is_some() || self.campaign.is_some())
+            && self.mission.as_ref().is_none_or(|m| !m.expired(s))
+            && self.combat.order.is_none() && self.combat.guard.is_none()
+            && !self.extra.paused && !s.screen_open && s.menu.is_none();
+        let exposed = pending_bite && Combat::exposed_to_bow(s, world);
+        if pending_bite && (escape.is_some() || exposed)
+            && let Some((since, before, _)) = self.eating.as_mut()
+        {
+            // Sprinting may lower hunger during a long escape. Time
+            // spent dodging is not time spent attempting to eat.
+            *since = now;
+            *before = s.food;
+        }
+        if let Some(mut c) = escape {
+            if exposed { self.combat.release_meal(s, &mut c); }
+            return c;
+        }
+        if exposed {
+            // No viable escape path, or an incoming projectile without
+            // a visible shooter. The normal shield rules still apply.
+            let mut c = Controls { active: true, ..Controls::idle() };
+            self.combat.guard_retreat(s, world, &mut c);
+            self.combat.release_meal(s, &mut c);
+            if c.use_hold || c.select.is_some() || (s.using_item && !s.blocking) {
+                return c;
+            }
+        }
         // 2. Combat.
         let combat = self.combat.tick(s, world, &TrustView(&self.trust));
         for (kind, data) in std::mem::take(&mut self.combat.events) {
             self.event(&kind, data);
         }
-        if let Some(c) = combat {
+        if let Some(mut c) = combat {
+            if exposed { self.combat.release_meal(s, &mut c); }
             return c;
         }
+        if exposed { return Controls::idle(); }
         // 3. Eating.
         if let Some((since, food, slot)) = self.eating {
             if s.food > food || now.saturating_sub(since) > 6000 {
@@ -1070,6 +1104,9 @@ impl Brain {
                 if s.food > food && self.mission.is_some() {
                     return Controls::idle();
                 }
+            } else if s.blocking {
+                // Release the offhand before reselecting the interrupted food.
+                return Controls { active: true, ..Controls::idle() };
             } else if slot.is_some_and(|i| i != s.selected) {
                 return Controls { select: slot, active: true, ..Controls::idle() };
             } else if !s.item(s.selected as usize).is_some_and(|it| inventory::food_value(&it.id).is_some()) {

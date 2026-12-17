@@ -294,7 +294,7 @@ impl Brain {
         }
         if m.escape.active() {
             if let Some((_, food, _)) = self.eating.as_mut() {
-                *food = s.food;
+                *food = (*food).min(s.food);
             }
             let mut controls = m.escape.tick_escape(s, w);
             self.combat.guard_retreat(s, w, &mut controls);
@@ -500,6 +500,7 @@ impl Brain {
         if self.nav_task.is_some() {
             // Let an unfinished route resume once the food bar changes.
             if s.food <= 14
+                && !Combat::exposed_to_bow(s, w)
                 && s.inventory
                     .iter()
                     .flatten()
@@ -615,6 +616,7 @@ impl Brain {
         m.observed = None;
         let urgent = s.food <= 14 && m.args.s("goal") != Some("food");
         if urgent
+            && !Combat::exposed_to_bow(s, w)
             && s.inventory
                 .iter()
                 .flatten()
@@ -802,8 +804,8 @@ impl Brain {
                     let recent_hit = tool == "furnace.smelt" && self.campaign.is_some()
                         && m.args.b("freshWorld") == Some(true) && args.b("privateFurnace") == Some(true)
                         && s.health < 12. && s.millis < self.workshop.smelt_after;
-                    if tool != "player.eat" && (recent_hit || self.campaign_work_unsafe(s)
-                        || Combat::exposed_to_bow(s, w)) {
+                    if Combat::exposed_to_bow(s, w)
+                        || tool != "player.eat" && (recent_hit || self.campaign_work_unsafe(s)) {
                         // No job started, so discard its unissued verification
                         // conditions and replan with the next safe observation.
                         m.next = Json::Null;
@@ -1083,6 +1085,122 @@ mod tests {
             sim.apply(&c);
         }
         assert!(moving_guard && released && sim.pos.z < 0.5, "{:?}", sim.pos);
+    }
+
+    fn interrupted_bite() -> (Brain, Snapshot, GridWorld) {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        sim.food = 15;
+        sim.give(0, "stone_pickaxe", 1);
+        sim.give(1, "cooked_mutton", 2);
+        sim.give(38, "iron_chestplate", 1);
+        sim.give(40, "shield", 1);
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        s.selected = 1;
+        s.pitch = -65.;
+        let mut b = Brain::new("meal", "epoch".into());
+        let args = Json::obj().with("goal", "credits").with("freshWorld", true);
+        b.call("agent.campaign_start", &args, &s, &sim.world);
+        let job = b.start_work("player.eat", &Json::obj(), "bite", &s, &sim.world);
+        assert!(job.get("error").is_none());
+        assert!(b.arbitrate(&s, &sim.world).use_hold);
+        s.using_item = true;
+        s.entities.push(crate::snapshot::EntityInfo {
+            id: 61, kind: "minecraft:skeleton".into(), height: 1.9, alive: true,
+            hostile: true, pos: Vec3::new(0.5, 64., 15.25), using_item: Some(true),
+            ..Default::default()
+        });
+        (b, s, sim.world)
+    }
+
+    #[test]
+    fn exposed_food_mission_defers_even_the_inventory_swap_until_clear() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        sim.food = 15;
+        sim.give(13, "cooked_mutton", 2);
+        let mut s = sim.snapshot();
+        s.entities.push(crate::snapshot::EntityInfo {
+            id: 61, kind: "minecraft:skeleton".into(), height: 1.9, alive: true,
+            hostile: true, pos: Vec3::new(0.5, 64., 15.25), using_item: Some(true),
+            ..Default::default()
+        });
+        let mut b = Brain::new("meal", "epoch".into());
+        b.mission_start(&Json::obj().with("goal", "food"), &s, &sim.world);
+        b.mission_tick(&s, &sim.world);
+        assert_eq!(b.mission_status().s("phase"), Some("recovering"));
+        assert!(b.pending_inventory.is_empty() && b.eating.is_none() && b.jobs.running().is_none());
+        s.entities.clear();
+        s.millis += 300;
+        b.mission_tick(&s, &sim.world);
+        assert_eq!(b.mission_status().s("phase"), Some("eating"));
+        assert!(!b.pending_inventory.is_empty() && b.eat_job.is_some());
+    }
+
+    #[test]
+    fn bow_draw_releases_active_bite_before_shield_and_preserves_the_food_job() {
+        let (mut b, mut s, w) = interrupted_bite();
+        let job = b.eat_job.clone().unwrap();
+        let first = b.arbitrate(&s, &w);
+        assert!(!first.use_hold && !first.use_click && first.active);
+        assert_eq!(first.select, Some(0));
+        assert!(b.campaign_work_unsafe(&s));
+        s.tick += 1;
+        s.millis += 50;
+        s.selected = 0;
+        // The client still reports the previous active hand for one frame.
+        assert!(!b.arbitrate(&s, &w).use_hold);
+        s.tick += 1;
+        s.millis += 50;
+        s.using_item = false;
+        let shield = b.arbitrate(&s, &w);
+        assert!(shield.use_hold && !shield.use_click && !shield.sprint);
+        assert!(crate::geom::view_vector(shield.yaw.unwrap(), 0.).z > 0.7);
+        assert_eq!(b.eat_job.as_ref(), Some(&job));
+        assert_eq!(s.food, 15);
+    }
+
+    #[test]
+    fn incoming_arrow_without_shooter_suspends_bite_until_a_real_hunger_receipt() {
+        let (mut b, mut s, w) = interrupted_bite();
+        let id = b.eat_job.clone().unwrap();
+        s.entities[0] = crate::snapshot::EntityInfo {
+            id: 7, kind: "minecraft:arrow".into(), alive: true,
+            pos: s.pos.add(Vec3::new(0., 1.5, 8.)), vel: Vec3::new(0., 0., -2.),
+            ..Default::default()
+        };
+        let release = b.arbitrate(&s, &w);
+        assert!(!release.use_hold && release.select == Some(0));
+        s.selected = 0;
+        s.using_item = false;
+        s.food = 14;
+        s.tick += 130;
+        s.millis += 6500;
+        assert!(b.arbitrate(&s, &w).use_hold);
+        s.entities.clear();
+        s.blocking = true;
+        s.using_item = true;
+        assert!(!b.arbitrate(&s, &w).use_hold);
+        s.blocking = false;
+        s.using_item = false;
+        assert_eq!(b.arbitrate(&s, &w).select, Some(1));
+        s.selected = 1;
+        assert!(b.arbitrate(&s, &w).use_hold);
+        assert!(b.eating.is_some());
+        s.food = 20;
+        b.arbitrate(&s, &w);
+        assert!(b.eating.is_none());
+        assert_eq!(b.jobs.get(&id).unwrap().state, JobState::Completed);
+    }
+
+    #[test]
+    fn bow_behind_a_wall_or_idle_bow_does_not_pause_the_bite() {
+        let (mut b, mut s, mut w) = interrupted_bite();
+        w.set(BlockPos::new(0, 65, 5), "stone");
+        assert!(!Combat::exposed_to_bow(&s, &w));
+        assert!(b.arbitrate(&s, &w).use_hold);
+        w.set(BlockPos::new(0, 65, 5), "air");
+        s.entities[0].using_item = Some(false);
+        assert!(!Combat::exposed_to_bow(&s, &w));
     }
 
     #[test]

@@ -58,6 +58,39 @@ pub(super) fn drawing(e: &EntityInfo) -> Option<bool> {
 }
 
 impl Combat {
+    fn guard_hand(s: &Snapshot, c: &mut Controls) -> bool {
+        let free = |slot| {
+            s.item(slot).is_none_or(|i| {
+                i.short().ends_with("_sword")
+                    || i.short().ends_with("_pickaxe")
+                    || i.short() == "stick"
+            })
+        };
+        if !s.blocking && !free(s.selected as usize) {
+            c.select = (0..9).find(|&i| free(i)).map(|i| i as u8);
+            return false;
+        }
+        true
+    }
+
+    // A held bite consumes Use before the offhand. Release and select
+    // together, but never infer that the new slot is active on this tick.
+    pub(crate) fn release_meal(&self, s: &Snapshot, c: &mut Controls) {
+        if s.blocking || !s.item(s.selected as usize)
+            .is_some_and(|i| inventory::food_value(&i.id).is_some())
+        { return; }
+        c.active = true;
+        c.use_hold = false;
+        c.use_click = false;
+        if self.self_defense && self.shield_enabled && !s.offhand_cooldown
+            && s.offhand().is_some_and(|i| i.short() == "shield" && i.count > 0
+                && i.durability_left().is_none_or(|n| n > 0))
+            && c.select.is_none() && c.inventory.is_empty() && c.actions.is_empty()
+        {
+            Self::guard_hand(s, c);
+        }
+    }
+
     pub(crate) fn guard_retreat(&mut self, s: &Snapshot, w: &dyn BlockView, c: &mut Controls) {
         if !self.self_defense
             || !self.shield_enabled
@@ -167,17 +200,7 @@ impl Combat {
         };
         // Main hand uses take priority over offhand blocking. Never issue
         // Use until a free hand or inert tool is actually observed.
-        let free = |slot| {
-            s.item(slot).is_none_or(|i| {
-                i.short().ends_with("_sword")
-                    || i.short().ends_with("_pickaxe")
-                    || i.short() == "stick"
-            })
-        };
-        if !s.blocking && !free(s.selected as usize) {
-            c.select = (0..9).find(|&i| free(i)).map(|i| i as u8);
-            return;
-        }
+        if !Self::guard_hand(s, c) { return; }
         face(s, c, aim);
         self.last_block_tick = Some(s.tick);
     }
