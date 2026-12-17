@@ -916,7 +916,7 @@ impl Run {
         let mut best = None;
         let mut score = i64::MAX;
         let mut preview = s.clone();
-        let (_, here_z) = self.bank_xz(s.feet());
+        let (here_x, here_z) = self.bank_xz(s.feet());
         for &(stand, q) in &self.plan.supply {
             if !source(w, q, false)
                 || !air(w, q.up())
@@ -930,9 +930,21 @@ impl Run {
                 return Some((s.feet(), Act::Scoop(q, false)));
             }
             let (x, z) = self.bank_xz(stand);
-            // A preview never authorizes pickup. When already on the
-            // lateral bank use the original stance if the real ray missed.
-            let skip = if here_z < 0 { z.min(2) } else { 0 };
+            // After the first pickup the actual off-centre ray can clip
+            // the mould. Try the intervening dry step before walking all
+            // the way to the original station. Always advance on this
+            // bank: a missed preview cannot send us back to the same cell.
+            let skip = if here_z < 0 {
+                z.min(2)
+            } else if s.count("lava_bucket") == 1
+                && s.count("bucket") > 0
+                && here_x == x
+                && z == here_z + 2
+            {
+                1
+            } else {
+                0
+            };
             for back in (0..=skip).rev() {
                 let at = self.plan.rim.p(x, 1, z - back);
                 let cost = at.dist_sqr(s.feet());
@@ -944,6 +956,51 @@ impl Run {
                     best = Some((at, Act::Scoop(q, false)));
                     score = cost;
                     break;
+                }
+            }
+        }
+        // Prefer a shared station for an upcoming pair of pours. Going
+        // one step farther on the outbound walk can remove a second walk
+        // and settle between scoops. Never change the source, switch banks
+        // or alter the upper pillar and water recovery schedules.
+        if here_z < 0
+            && s.count("lava_bucket") == 0
+            && s.count("bucket") >= 2
+            && let Some((at, Act::Scoop(first, false))) = best
+            && let Some((_, Act::Cast(q, _, _))) = self.jobs.get(self.i)
+            && ![self.plan.rim.p(0, 3, 0), self.plan.rim.p(3, 3, 0)].contains(q)
+            && matches!(self.jobs.get(self.i + 1), Some((_, Act::Cast(..))))
+        {
+            let (x, z) = self.bank_xz(at);
+            let next = self.plan.rim.p(x, 1, z + 1);
+            let paired = |s: &Snapshot| {
+                self.plan
+                    .supply
+                    .iter()
+                    .filter(|(stand, other)| {
+                        *other != first
+                            && self.bank_xz(*stand).0 == x
+                            && stand.dist_sqr(s.feet()) <= 4
+                    })
+                    .take(6)
+                    .any(|&(stand, other)| {
+                        bank(w, stand.down())
+                            && transit(w, stand)
+                            && air(w, stand.up())
+                            && source(w, other, false)
+                            && air(w, other.up())
+                            && can_collect(s, w, other)
+                    })
+            };
+            preview.pos = at.bottom_center();
+            if z >= 0
+                && z < self.bank_xz(first).1
+                && self.plan.rim.dry(w, x, z + 1)
+                && !paired(&preview)
+            {
+                preview.pos = next.bottom_center();
+                if can_collect(&preview, w, first) && paired(&preview) {
+                    return Some((next, Act::Scoop(first, false)));
                 }
             }
         }
@@ -2201,6 +2258,70 @@ mod tests {
             assert_eq!(run.scoop(&snapshot(&sim), &sim.world).unwrap().0, direct);
             sim.world.set(q, "lava[level=3]");
             assert!(run.scoop(&snapshot(&sim), &sim.world).is_none());
+        }
+    }
+
+    #[test]
+    fn two_donors_share_a_verified_departure_and_recheck_after_pickup() {
+        for dir in DIR {
+            let (r, mut sim) = fixture(dir);
+            let mut run = launch(&sim);
+            let near = r.p(3, 0, 2);
+            let far = r.p(3, 0, 3);
+            let shared = r.p(4, 1, 1);
+            let lip = r.p(4, 1, 0);
+            run.i = run
+                .jobs
+                .iter()
+                .position(|(_, act)| matches!(act, Act::Cast(q, _, _) if *q == r.p(3, 2, 0)))
+                .unwrap();
+            run.plan.supply = vec![(r.p(4, 1, 2), near), (r.p(4, 1, 3), far)];
+            sim.world.set(r.p(3, 1, 0), "obsidian");
+            sim.pos = r.p(3, 1, -1).bottom_center();
+            sim.give(2, "bucket", 1);
+            let s = snapshot(&sim);
+            assert_eq!(s.count("bucket"), 2);
+            assert_eq!(run.scoop(&s, &sim.world).unwrap().0, shared);
+            sim.world.set(far, "lava[level=3]");
+            assert_eq!(run.scoop(&s, &sim.world).unwrap().0, lip);
+            sim.world.set(far, "lava");
+            sim.world.set(shared, "stone");
+            assert_eq!(run.scoop(&s, &sim.world).unwrap().0, lip);
+            sim.world.set(shared, "air");
+            sim.pos = shared.bottom_center();
+            assert!(can_collect(&snapshot(&sim), &sim.world, near));
+            sim.world.set(near, "air");
+            sim.give(2, "lava_bucket", 1);
+            let s = snapshot(&sim);
+            assert_eq!(
+                run.pair(&s, &sim.world, run.jobs[run.i].1).unwrap().0,
+                shared
+            );
+            sim.world.set(far, "air");
+            assert!(run.pair(&s, &sim.world, run.jobs[run.i].1).is_none());
+        }
+    }
+
+    #[test]
+    fn clipped_second_ray_uses_one_dry_intermediate_without_backtracking() {
+        for dir in DIR {
+            let (r, mut sim) = fixture(dir);
+            let mut run = launch(&sim);
+            let source = r.p(2, 0, 2);
+            let direct = r.p(4, 1, 2);
+            let middle = r.p(4, 1, 1);
+            run.plan.supply = vec![(direct, source)];
+            sim.pos = r.p(4, 1, 0).bottom_center();
+            sim.give(2, "lava_bucket", 1);
+            sim.world.set(r.p(3, 2, 1), "stone");
+            let s = snapshot(&sim);
+            assert!(!can_collect(&s, &sim.world, source));
+            assert_eq!(run.scoop(&s, &sim.world).unwrap().0, middle);
+            sim.world.set(middle, "water");
+            assert_eq!(run.scoop(&s, &sim.world).unwrap().0, direct);
+            sim.world.set(middle, "air");
+            sim.pos = middle.bottom_center();
+            assert_eq!(run.scoop(&snapshot(&sim), &sim.world).unwrap().0, middle);
         }
     }
 
