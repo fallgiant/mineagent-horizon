@@ -3207,7 +3207,17 @@ impl Brain {
                 goal = Goal::Block(last.to);
                 surface_walk = Some(moves);
                 strategy = "surface_forage";
-            } else if food_search && exit.is_none() && c.stationary_surveys >= 1
+            // A depleted respawn can be below the desert survey's health
+            // threshold. The normal timber fallback rejects even stable sand.
+            // On a repeated quiet scout, use the same checked, reversible
+            // surface steps as a food search without enabling long jumps.
+            } else if exit.is_none() && c.stationary_surveys >= 1
+                && (food_search || barren && next.s("kind") == Some("scout")
+                    && stage.s("goal") == Some("credits") && stage.b("freshWorld") == Some(true)
+                    && s.integrated && !s.creative && !s.using_item && s.vehicle_id.is_none()
+                    && s.health.is_finite() && s.health > 0. && s.hurt_time == 0 && s.damage_taken == 0.
+                    && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                        && e.pos.distance_sqr(s.pos) < 144.))
                 && stage.b("explore") != Some(false)
                 && let Some(moves) = forage_exit::route(s, w, span, &c.surface_surveys)
                 && let Some(last) = moves.last()
@@ -7237,6 +7247,53 @@ mod tests {
         assert_eq!(p.x.abs().max(p.z.abs()),4);
         sim.pos = p.bottom_center();
         assert!(upwards_step(&sim.snapshot(),&sim.world,1,None).is_some());
+    }
+
+    #[test]
+    fn depleted_timber_scout_can_leave_a_supported_sand_pocket() {
+        // Series 27. The six cells west of the respawn were a level
+        // three-layer sand shelf over sandstone. Isolate that one exit.
+        for (dx,dz) in [(1,0), (-1,0), (0,1), (0,-1)] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5,67.,0.5));
+            sim.world.ground = 48;
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            s.health = 4.17;
+            s.food = 17;
+            s.on_ground = true;
+            let f = s.feet();
+            for i in 0..=6 {
+                let p = f.offset(i*dx,0,i*dz);
+                for j in 1..=3 { sim.world.set(p.offset(0,-j,0),"sand"); }
+                sim.world.set(p.offset(0,-4,0),"sandstone");
+            }
+            let stage = goal("credits").with("freshWorld",true)
+                .with("allowBreak",false).with("allowPlace",false);
+            let next = Json::obj().with("kind","scout").with("lookFor",vec!["oak_log"]);
+            for supported in [true,false] {
+                if !supported { sim.world.set(f.offset(dx,-4,dz),"air"); }
+                let mut b = Brain::new("qa","session".into());
+                start(&mut b,&s,&sim.world,stage.clone());
+                let mut c = b.campaign.take().unwrap();
+                c.last = Json::obj();
+                c.last_survey = Some(f);
+                c.stationary_surveys = 55;
+                b.scout(&mut c,&s,&sim.world,&stage,&next);
+                if !supported {
+                    assert_ne!(c.last.s("strategy"),Some("leave_forage_pocket"));
+                    continue;
+                }
+                assert_eq!(c.last.s("strategy"),Some("leave_forage_pocket"));
+                assert!(b.nav.segment_complete && b.nav.moves.len() >= 2);
+                let settings = &b.nav.settings;
+                assert!(!settings.allow_break && !settings.allow_place && !settings.allow_sprint
+                    && !settings.allow_water && !settings.allow_parkour);
+                for m in &b.nav.moves {
+                    assert_eq!(m.to,m.from.offset(dx,0,dz));
+                    assert!(m.breaks.is_empty() && m.place.is_none() && !m.sprint);
+                }
+            }
+        }
     }
 
     #[test]
