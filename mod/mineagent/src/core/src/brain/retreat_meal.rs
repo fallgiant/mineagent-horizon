@@ -203,6 +203,77 @@ pub(super) fn resume_survey(
 }
 
 impl Brain {
+    // A survey can run for several seconds without a mission handoff.
+    // Crossing into melee range below 18 food then loses the regeneration
+    // window for the entire chase. Pause only for a visible slow walker
+    // on the route ahead. The destination and navigation task stay intact.
+    pub(in crate::brain) fn approach_bite(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        if !(15..=17).contains(&s.food) || !matches!(self.nav_task, Some(NavTask::Goto))
+            || !self.nav.active() || self.mission.is_some() || self.eating.is_some()
+            || self.eat_job.is_some() || self.combat.order.is_some() || self.combat.guard.is_some()
+            || self.jobs.running().is_some() || self.workshop.busy() || self.extra.paused
+            || self.extra.busy() || !self.pending_inventory.is_empty()
+            || self.pending_select.is_some() || self.pending_look.is_some()
+            || !s.integrated || !s.on_ground || s.health < 18. || s.on_fire
+            || s.screen_open || s.menu.is_some() || s.in_water || s.in_lava || s.eye_in_water
+            || s.using_item || s.blocking || s.hurt_time > 0 || s.damage_taken > 0.
+            || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+        {
+            return None;
+        }
+        let c = self.campaign.as_ref()?;
+        let stage = c.stages.get(c.index)?;
+        if stage.s("goal") != Some("credits") || stage.b("freshWorld") != Some(true)
+            || c.phase != "exploring" || c.awaiting || c.last.s("strategy") != Some("surface_forage")
+            || c.evade.active() || c.campaign_input.is_some() || c.death.is_some()
+            || c.reclaim.active() || c.boat.active() || c.entry.is_some() || c.work_after > s.millis
+            || s.players.iter().any(|(id,_)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        {
+            return None;
+        }
+        let Goal::Block(to) = self.nav.goal.as_ref()? else { return None };
+        let mut approaching = None;
+        for e in &s.entities {
+            if e.is_player { return None; }
+            if !e.hostile || !e.alive { continue; }
+            let d = e.pos.sub(s.pos).horizontal_length();
+            if !d.is_finite() || d < 14. { return None; }
+            if d >= 24. { continue; }
+            if !matches!(e.short_kind(), "zombie" | "zombie_villager" | "husk")
+                || !(1.7..=2.1).contains(&e.height)
+            {
+                return None;
+            }
+            if d <= 20. && (e.pos.y - s.pos.y).abs() <= 5.
+                && e.pos.sub(to.bottom_center()).horizontal_length() < 8.
+            {
+                approaching = Some(e);
+            }
+        }
+        let walker = approaching?;
+        if self.events.events.iter().rev().take_while(|e| s.millis.saturating_sub(e.at_ms) < 30_000)
+                .any(|e| e.kind == "approach_meal")
+        {
+            return None;
+        }
+        // Prefer saturation for the imminent fight. Require a second safe
+        // ration so this preventive stop cannot consume the final meal.
+        let mut units = 0;
+        let slot = (0..36).filter_map(|i| {
+            let item = s.item(i)?;
+            if item.count == 0 || matches!(item.short(), "chicken" | "golden_apple" | "enchanted_golden_apple") {
+                return None;
+            }
+            let (value, saturation) = inventory::food_value(&item.id)?;
+            if value >= 3 { units += item.count; }
+            (value + s.food >= 20 && saturation >= 6.).then_some(((saturation * 10.) as u32, i < 9, i))
+        }).max()?.2;
+        if units < 2 || !dry(w, s.feet()) || !crate::combat::line_of_sight(w, s.eye(), walker.eye()) {
+            return None;
+        }
+        self.stage_gap_meal(s, slot, "approach_meal")
+    }
+
     pub(super) fn retreat_meal(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
         let c = self.campaign.as_ref()?;
         let stage = c.stages.get(c.index)?;
@@ -315,6 +386,10 @@ impl Brain {
             })
             .max_by_key(|(score, _)| *score)?
             .1;
+        self.stage_gap_meal(s, slot, "retreat_meal")
+    }
+
+    fn stage_gap_meal(&mut self, s: &Snapshot, slot: usize, kind: &str) -> Option<Controls> {
         let staging = if slot < 9 {
             slot as u8
         } else {
@@ -335,7 +410,7 @@ impl Brain {
         self.eating = Some((s.millis, s.food, select));
         self.pending_inventory.extend(ops);
         self.event(
-            "retreat_meal",
+            kind,
             Json::obj().with("food", s.food).with("slot", slot as u32),
         );
         // Drain the queued swap before selecting, even if the previous
@@ -365,6 +440,62 @@ mod tests {
         assert_eq!(result.b("active"), Some(true), "{result}");
         b.campaign.as_mut().unwrap().work_after = 11000;
         (b, s, sim.world)
+    }
+
+    fn crossing() -> (Brain, Snapshot, GridWorld) {
+        let (mut b,mut s,w)=gap();
+        s.food=17;
+        s.health=20.;
+        s.inventory[4]=Some(Item::new("porkchop",1));
+        s.entities.push(EntityInfo {
+            id: 47, kind:"minecraft:zombie".into(), hostile:true, alive:true, height:1.95,
+            pos:Vec3::new(15.,64.,0.5), ..Default::default()
+        });
+        let c=b.campaign.as_mut().unwrap();
+        c.work_after=0;
+        c.phase="exploring";
+        c.last=Json::obj().with("strategy","surface_forage");
+        b.nav_task=Some(NavTask::Goto);
+        b.nav.start(Goal::Block(s.feet().offset(13,0,5)),NavSettings::default());
+        (b,s,w)
+    }
+
+    #[test]
+    fn surface_survey_preserves_route_and_fills_saturation_ahead_of_contact() {
+        let (mut b,mut s,w)=crossing();
+        let goal=b.nav.goal.clone();
+        b.mission_escape(&s,&w);
+        assert_eq!(b.eating,Some((s.millis,17,Some(3))));
+        assert_eq!(b.nav.goal,goal);
+        assert!(b.nav.active() && b.pending_inventory.is_empty());
+        // A failed use may not freeze an active survey by retrying forever.
+        b.eating=None;
+        s.millis+=6_100;
+        b.approach_bite(&s,&w);
+        assert!(b.eating.is_none());
+    }
+
+    #[test]
+    fn surface_survey_does_not_stop_for_an_unsafe_or_irrelevant_meal() {
+        for case in 0..11 {
+            let (mut b,mut s,mut w)=crossing();
+            match case {
+                0 => s.entities[0].height=0.97,
+                1 => s.entities[0].pos.x=14.,
+                2 => s.entities[0].pos.x=-14.,
+                3 => s.entities[0].kind="minecraft:skeleton".into(),
+                4 => s.inventory[4]=None,
+                5 => s.inventory[4]=Some(Item::new("chicken",1)),
+                6 => s.food=18,
+                7 => w.set(s.feet().down(),"air"),
+                8 => w.set(s.feet().offset(5,1,0),"stone"),
+                9 => s.integrated=false,
+                _ => s.entities.push(EntityInfo {id:48,kind:"minecraft:spider".into(),hostile:true,
+                    alive:true,pos:Vec3::new(18.,64.,0.),..Default::default()}),
+            }
+            b.approach_bite(&s,&w);
+            assert!(b.eating.is_none() && b.pending_inventory.is_empty(),"case {case}");
+        }
     }
 
     #[test]

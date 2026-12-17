@@ -243,6 +243,9 @@ impl Brain {
             self.combat.guard_retreat(s, w, &mut controls);
             return Some(controls);
         }
+        if let Some(controls) = self.approach_bite(s, w) {
+            return Some(controls);
+        }
         let m = self.mission.as_mut()?;
         if self.workshop.busy()
             || s.screen_open
