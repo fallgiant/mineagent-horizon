@@ -279,6 +279,57 @@ mod tests {
     }
 
     #[test]
+    fn surface_probe_batches_a_second_mutton_before_the_next_bite() {
+        let (mut s, _, a) = setup();
+        s.pos = BlockPos::new(0, 87, 0).bottom_center();
+        let mut w = GridWorld::flat();
+        w.ground = 87;
+        let args = a.with("prepareSurfaceProbe", true);
+        s.inventory[9] = Some(Item::new("mutton", 2));
+        s.inventory[10] = Some(Item::new("oak_planks", 4));
+        s.inventory[11] = None;
+        s.inventory[15] = Some(Item::new("cooked_mutton", 1));
+        let step = |s: &Snapshot| {
+            plan(s, &w, &EventStore::new("qa".into()), &args)
+                .get("next")
+                .unwrap()
+                .clone()
+        };
+        let meal = step(&s);
+        assert_eq!(meal.b("portalMeal"), Some(true), "{meal}");
+        let job = meal.get("arguments").unwrap();
+        assert_eq!(job.s("output"), Some("minecraft:cooked_mutton"));
+        assert_eq!(job.i("count"), Some(2));
+        assert_eq!(job.b("cleanupAfter"), Some(true));
+        let mut fed = s.clone();
+        fed.inventory[9] = None;
+        fed.inventory[15] = Some(Item::new("cooked_mutton", 2));
+        assert!(reserve(&fed) >= TRAVEL_MINIMUM);
+        assert_ne!(step(&fed).b("portalMeal"), Some(true));
+
+        // One spare board, or a second cold start reserved for ore,
+        // still permits the original minimum batch.
+        for (boards, ore) in [(3, false), (4, true)] {
+            let mut scarce = s.clone();
+            scarce.inventory[10] = Some(Item::new("oak_planks", boards));
+            if ore {
+                scarce.inventory[16] = Some(Item::new("raw_iron", 1));
+            }
+            let meal = step(&scarce);
+            assert_eq!(meal.get("arguments").and_then(|j| j.i("count")), Some(1), "{meal}");
+        }
+        s.entities.push(EntityInfo {
+            hostile: true,
+            alive: true,
+            pos: s.pos.add(Vec3::new(15.08, 0., 0.)),
+            ..Default::default()
+        });
+        assert_ne!(step(&s).b("portalMeal"), Some(true));
+        s.entities.clear();
+        assert_eq!(step(&s).b("portalMeal"), Some(true));
+    }
+
+    #[test]
     fn late_bank_scout_cooks_beef_with_incidental_ore_only_when_fuel_covers_both() {
         let (mut s, _, a) = setup();
         let w = GridWorld::flat();

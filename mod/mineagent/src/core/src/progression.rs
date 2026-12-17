@@ -1525,6 +1525,15 @@ impl<'a> Survey<'a> {
             && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
                 && e.pos.distance_sqr(s.pos) <= 144.);
         let deep = descending || self.can_cast && deep_meal::before_probe(s,self.world,next,args);
+        // A fresh surface probe can wait for another site. Do not commit
+        // the private furnace or its fuel inside the same threat radius
+        // that would prevent us recovering an interrupted meal.
+        let surface_probe = deep && !descending && args.b("prepareSurfaceProbe") == Some(true);
+        if surface_probe && s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+            && e.pos.distance_sqr(s.pos) <= 256.)
+        {
+            return None;
+        }
         // End crystals can erase an entire first pass. Two steaks were
         // exhausted recovering from the landing alone. Use one private
         // furnace batch for up to four substantial meals at the last safe
@@ -1640,7 +1649,19 @@ impl<'a> Survey<'a> {
             workshop::station_site(s, self.world, &[])?;
             return self.bank_meal_timber(events);
         };
-        let (raw, cooked, count, _) = batch(capacity)?;
+        let (raw, cooked, mut count, value) = batch(capacity)?;
+        // A pair of six-point meals clears departure but loses the probe
+        // reserve after just one bite. Finish one extra in this same load
+        // when a bite of the new food would otherwise strand us. Never
+        // borrow handles or ore fuel, or make another trip for ingredients.
+        if surface_probe && ore == 0 && count < capacity && value < target
+            && ready + (count - 1) * value < target
+            && s.inventory.iter().take(36).flatten().any(|it| it.short() == raw && it.count > count)
+            && workshop::burn_ticks(&fuel).is_some_and(|ticks| s.inventory.iter().take(36).flatten()
+                .any(|it| it.id == fuel && it.count.saturating_mul(ticks) >= (count + 1) * 200))
+        {
+            count += 1;
+        }
         workshop::station_site(s, self.world, &[])?;
         Some(self.smelt_job(raw, cooked, count, Some(fuel))
             .with("reason", if final_meal { "Cook carried food for recovery after entering the End." }
