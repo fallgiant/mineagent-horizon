@@ -15,6 +15,7 @@ mod desert;
 mod fields;
 mod frontier;
 mod herds;
+mod rabbit;
 mod trees;
 pub(crate) use trees::canopy_matches;
 
@@ -487,16 +488,20 @@ fn emergency_prey<'a>(s: &'a Snapshot, w: &dyn BlockView, target: Option<i32>)
     -> Option<(&'a EntityInfo, &'static str)>
 {
     if !matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
-        || !s.pos.is_finite() || !(s.health > 4. && s.health <= 6.) || s.food > 14
+        || !s.pos.is_finite() || !(s.health > 0. && s.health <= 6.) || s.food >= 18
         || s.inventory.iter().flatten().any(|i| i.count > 0 && i.short() != "chicken"
             && inventory::food_value(&i.id).is_some())
     { return None; }
+    if s.health <= 4. || s.food > 14 {
+        return rabbit::candidate(s,w,target);
+    }
     hunt_candidates(s, w, 0.0..=7., false).into_iter()
         .filter(|(e, _, _)| target.is_none_or(|id| id == e.id)
             && matches!(e.short_kind(), "sheep" | "cow" | "pig") && !e.fuse_lit)
         .take(4)
         .find(|(e, _, _)| line_of_sight(w, s.eye(), e.eye()) && quiet_shelf(s, w, e.pos))
         .map(|(e, _, drop)| (e, drop))
+        .or_else(||rabbit::candidate(s,w,target))
 }
 
 pub(crate) fn emergency_in_reach(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
@@ -530,6 +535,7 @@ impl Forage {
                 .with("seconds", 2).with("mode", "legit").with("style", "sword"))));
         }
         if orders >= 4 { return None; }
+        if drop=="rabbit" { return rabbit::leg(s,w,animal).map(|action|(drop,action)); }
         let goal = crate::path::Goal::Block(animal.pos.block());
         let path = crate::path::plan(&dry_context(w), s.feet(), &goal, 96);
         if !safe_route(s, w, &path) || path.moves.len() > 8 { return None; }
@@ -1306,6 +1312,10 @@ impl Forage {
         // A closer piece of leather or wool can be over a gap. Test only
         // a small number of alternatives and keep the original two-walk cap.
         for (_,_,item) in items.into_iter().take(3) {
+            if s.health <= 6. && source.food_drop == "rabbit" {
+                if rabbit::pickup(s,w,item) { return Some(item.pos.block()); }
+                continue;
+            }
             if let Some(target) = Self::drop_stance(s,w,item,source.animal.is_some()) {
                 return Some(target);
             }
