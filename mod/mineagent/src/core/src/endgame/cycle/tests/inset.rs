@@ -174,6 +174,7 @@ fn west_mirror() -> (Cycle, Snapshot, GridWorld, Json) {
         confirmed: 1,
         placed: 1,
         pre: 1,
+        staging_since: Some(867),
         start: Some(2042),
         descent: Some(2784),
         use_tick: 3169,
@@ -267,14 +268,24 @@ fn mirrored_rear_escape_rechecks_each_swept_neighbor_and_receipt() {
 
 #[test]
 fn inbound_alignment_expires_without_a_matching_boss_or_timely_landing() {
-    let (mut c, mut s, w, _) = west_mirror();
+    let (c, mut s, _, _) = west_mirror();
     s.tick = 3264;
     assert!(c.within_window(&s, s.tick));
     s.tick += 1;
     assert!(!c.within_window(&s, s.tick));
-    s.tick = 3188;
+    // Use a separate active cycle, retaining a complete, valid part pair
+    // while changing identity. Returning to the same ID cannot reopen it.
+    let (mut c, mut s, w, _) = west_mirror();
+    assert!(c.within_window(&s, s.tick));
+    s.tick += 1;
     s.entities[0].id = 200;
+    s.entities[1].id = 201;
+    assert!(parts(&s).is_some());
     c.observe(&s, &w);
+    assert_eq!(c.late_opening, None);
+    s.tick += 1;
     s.entities[0].id = 100;
+    s.entities[1].id = 101;
+    c.observe(&s, &w);
     assert!(!c.within_window(&s, s.tick));
 }
