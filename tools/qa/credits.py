@@ -482,6 +482,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
     check(not native("agent.campaign_status")["active"], "Campaign already active")
     guard(name, epoch)
     previous = None
+    last_cast = None
     heartbeat = 0.0
     picks = PickTelemetry()
     deadline = time.monotonic()+seconds
@@ -501,6 +502,12 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
             trace.poll(name, observed=state)
             campaign = native("agent.campaign_status")
             check(campaign["creativeSeen"] is False, "Campaign saw creative mode")
+            # Preserve bucket receipts even when the mission phase stays constant.
+            cast = campaign.get("compactEdgeTrace")
+            receipt = {k: v for k, v in cast.items() if k != "tick"} if cast else None
+            if receipt and receipt != last_cast:
+                emit("compact_cast", trace=cast)
+            last_cast = receipt
             key = (campaign["phase"],campaign["steps"],campaign["attempts"],state["player"]["health"],state["dimension"], campaign["active"], campaign["complete"])
             if key != previous or time.monotonic() >= heartbeat:
                 heartbeat = time.monotonic() + 10
