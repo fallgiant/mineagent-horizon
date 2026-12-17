@@ -41,6 +41,32 @@ def evidence(turn=0):
     return turn, [start, live, lit, last], changes, events
 
 
+def fan_evidence(turn):
+    _,(start,live,lit,last),changes,events = evidence(turn)
+    plan = dict(live["plan"],base=list(lab.at(turn,0,-1,0)),fanDonors=4)
+    live.update(plan=plan)
+    lit.update(plan=plan)
+    rows = [start,live]
+    donors = [(0,1),(3,1)] + [(x,z) for z in (2,3) for x in range(4)]
+    remaining = set(live["lava"])
+    clicks = []
+    for i,(x,z) in enumerate(donors):
+        target = lab.at(turn,x,-1,z)
+        stand = lab.at(turn,-1 if x<2 else 4,0,min(z,2))
+        feet = [stand[0]+.5,stand[1],stand[2]+.5]
+        tick = 70+i*30
+        rows.append(dict(live,tick=tick-3,seconds=(tick-3)/20,pos=list(stand),
+                         lava=sorted(remaining),items=dict(live["items"],bucket=2,lava_bucket=0)))
+        clicks.append(dict(kind="collectLava",tick=tick,observedTick=tick+2,target=target,
+                           feet=feet,lostSources=[target],confirmed=True,unloadedSources=0,
+                           emptyBefore=2,emptyAfter=1,lavaBefore=0,lavaAfter=1))
+        remaining.remove(target)
+        rows.append(dict(live,tick=tick+4,seconds=(tick+4)/20,pos=list(stand),lava=sorted(remaining),
+                         compactEdgeTrace=dict(fanDonors=4,clicks=clicks[-3:])))
+    lit["lava"] = sorted(remaining.intersection(lit["lava"]))
+    return turn,[*rows,lit,last],changes,events,"fan"
+
+
 class EdgeCast(unittest.TestCase):
     def irregular(self, turn, case):
         cells = fixture(turn)
@@ -97,6 +123,57 @@ class EdgeCast(unittest.TestCase):
                 row["items" if case == "salvage" else "cooled"] = {}
             with self.assertRaises(RuntimeError):
                 lab.irregular_receipts(*args)
+
+    def test_both_shore_walks_blocked_in_every_rotation(self):
+        for turn in range(4):
+            cells = fixture(turn)
+            for stop in lab.STOPS:
+                cells[lab.at(turn,*stop)] = "stone"
+            lab.validate_start(turn,cells,"fan")
+            lab.read_scene(turn,cells,"fan")
+            proof = lab.verify(*fan_evidence(turn))
+            self.assertEqual(len(proof["obliqueSources"]),4)
+            self.assertEqual(len(proof["observedOblique"]),4)
+            self.assertEqual(proof["arrival"],[0,66,0])
+            del cells[lab.at(turn,*lab.STOPS[0])]
+            with self.assertRaises(RuntimeError):
+                lab.validate_start(turn,cells,"fan")
+            with self.assertRaises(RuntimeError):
+                lab.read_scene(turn,cells,"fan")
+
+    def test_fan_requires_oblique_rays_inventory_confirmation_and_actual_entry(self):
+        for fault in ("base","plan","direct","wrong_target","no_gain","no_cost","no_loss","no_entry","no_trace","unfunded"):
+            args = fan_evidence(2)
+            rows = args[1]
+            click = rows[-3]["compactEdgeTrace"]["clicks"][-1]
+            if fault=="base":
+                rows[1]["plan"]["base"] = [0,0,0]
+            elif fault=="plan":
+                rows[1]["plan"]["fanDonors"] = 0
+            elif fault=="direct":
+                click["feet"] = lab.at(2,4,0,3)
+            elif fault=="wrong_target":
+                click["target"] = lab.at(2,1,-1,0)
+            elif fault=="no_gain":
+                for row in rows[2:-2]:
+                    row["items"] = dict(row["items"],lava_bucket=1)
+            elif fault=="no_cost":
+                for row in rows[2:-2]:
+                    row["items"] = dict(row["items"],bucket=1)
+            elif fault=="unfunded":
+                for row in rows:
+                    if row.get("compactEdgeTrace"):
+                        row["compactEdgeTrace"]["fanDonors"] = 0
+            elif fault=="no_loss":
+                for row in rows[2:-2]:
+                    row["lava"] = rows[1]["lava"]
+            elif fault=="no_trace":
+                for row in rows:
+                    row.pop("compactEdgeTrace",None)
+            else:
+                args[2].clear()
+            with self.subTest(fault=fault), self.assertRaises(RuntimeError):
+                lab.verify(*args)
 
     def test_no_discount_without_exhausted_stock_and_water_contact(self):
         for turn in range(4):

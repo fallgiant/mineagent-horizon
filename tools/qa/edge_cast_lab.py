@@ -3,9 +3,11 @@
 eval "$(agentdesk env)"
 python3 -B tools/qa/bounded.py --mib 2336 --seconds 420 -- python3 -B -u tools/qa/edge_cast_lab.py VERSION --turn 0
 Use --case salvage or --case deep for a nine-donor pool or a buried second source.
+Use --case fan to block both side walks and require oblique donor pickups.
 Use --turn all for four sequential fresh worlds (increase the outer deadline to 1680s).
 """
 import argparse
+import math
 import os
 from pathlib import Path
 import signal
@@ -30,6 +32,8 @@ KIT = dict(iron_pickaxe=1, iron_shovel=1, stone_axe=1, shield=1, iron_chestplate
            water_bucket=1, bucket=1, flint_and_steel=1, cobblestone=12, dirt=2)
 FORBIDDEN = ("obsidian", "diamond", "diamond_pickaxe", "netherite_pickaxe", "fire_charge")
 POLICY = dict(stair.POLICY, seconds=240, speedcast=True)
+CASES = ("standard", "salvage", "deep", "fan")
+STOPS = ((-1,0,3), (4,0,3))
 
 
 def at(turn, x, y, z):
@@ -45,7 +49,7 @@ def box(turn, low, high):
 
 
 def pool(turn, case="standard"):
-    check(case in ("standard", "salvage", "deep"), "Unknown shoreline")
+    check(case in CASES, "Unknown shoreline")
     depth = 4 if case == "salvage" else 6
     sources = {at(turn, x, -1, z) for x in range(4) for z in range(depth)}
     if case == "salvage":
@@ -78,6 +82,8 @@ def validate_start(turn, cells, case="standard"):
             for y in range(-2, 7):
                 p = at(turn, x, y, z)
                 want = "lava" if p in sources else "stone" if y < 0 else "air"
+                if case=="fan" and (x,y,z) in STOPS:
+                    want = "stone"
                 check(cells.get(p, "air") == want, ("Contaminated shoreline", p, want, cells.get(p)))
 
 
@@ -97,6 +103,8 @@ def setup(proc, epoch, turn, case="standard"):
     if case == "deep":
         fills.append(((2,-3,0), (2,-3,0), "stone"))
         fills.append(((2,-2,0), (2,-2,0), "lava"))
+    if case=="fan":
+        fills.extend((p,p,"stone") for p in STOPS)
     for a, b, block in fills:
         field.cmd(f"fill {field.xyz(box(turn, a, b))} {block}")
     start = at(turn, 1, 0, -2)
@@ -112,15 +120,28 @@ def setup(proc, epoch, turn, case="standard"):
         field.expect(point, "lava[level=0]")
     if case == "deep":
         field.expect(at(turn, 2, -3, 0), "stone")
+    if case=="fan":
+        for stop in STOPS:
+            field.expect(at(turn,*stop), "stone")
     validate_start(turn, observe(turn), case)
     check(not mq.call("agent.campaign_status")["active"], "Unexpected active campaign")
     plan = mq.call("agent.progression", **dict(POLICY, goal="dragon", pinnedGather=True))["next"]
     emit("fixture", epoch=epoch, turn=turn, start=start, kit=KIT, policy=POLICY, plan=plan,
          case=case, sources=sorted(pool(turn, case)))
     check_plan(plan)
+    if case=="fan":
+        check_fan_plan(turn,plan)
 
 
-def read_scene(turn, cells):
+def check_fan_plan(turn,plan):
+    check(tuple(plan.get("base",()))==at(turn,0,-1,0)
+          and type(plan.get("fanDonors")) is int and plan["fanDonors"]>0,
+          ("Wrong or unconfirmed oblique plan",plan))
+
+
+def read_scene(turn, cells, case="standard"):
+    if case=="fan":
+        check(all(cells.get(at(turn,*p))=="stone" for p in STOPS), "Missing shore obstruction")
     # Outer cooled lake cells may also turn to obsidian. Identify the ten
     # rim cells by the live aperture, independent of planner coordinates.
     aperture = select(cells, "nether_portal")
@@ -193,6 +214,36 @@ def gate(turn, scene):
     return stair.gate({p: "obsidian" for p in frame} | {p: "nether_portal" for p in aperture})
 
 
+def fan_proof(turn, frames, clicks):
+    # Six ordinary cells remain in the first two rows once the cooling
+    # anchors are excluded. A tenth scoop must reach beyond the obstructions.
+    rear = {at(turn,x,-1,z) for x in range(4) for z in range(3,6)}
+    bank = {at(turn,x,0,z) for x in (-1,4) for z in range(-1,3)}
+    angled = []
+    observed = []
+    for tick,c in sorted(clicks.items()):
+        q = tuple(c["lostSources"][0])
+        if q not in rear:
+            continue
+        check(tuple(c.get("target",()))==q and tuple(map(math.floor,c.get("feet",()))) in bank,
+              ("Missing oblique pickup from the original shore",c))
+        angled.append(q)
+        # Match an independently polled, short source-to-bucket transition.
+        # Polls can straddle two pickups. Require the same gain and loss
+        # count, including this donor, before any lava is spent.
+        for a,b in zip(frames,frames[1:]):
+            if not a["tick"]<=tick<=b["tick"]+2 or b["tick"]-a["tick"]>16:
+                continue
+            lost = set(map(tuple,a["lava"])) - set(map(tuple,b["lava"]))
+            gain = b["items"].get("lava_bucket",0)-a["items"].get("lava_bucket",0)
+            spent = a["items"].get("bucket",0)-b["items"].get("bucket",0)
+            if q in lost and gain==len(lost)==spent and 1<=gain<=2:
+                observed.append(q)
+                break
+    check(len(angled)>=4 and observed, "No independent oblique source and bucket evidence")
+    return dict(obliqueSources=angled, observedOblique=observed)
+
+
 def irregular_receipts(turn, case, frames, lit):
     """Cross-check the native three-action history with separate block and inventory reads."""
     center = at(turn, 2, -1, 0)
@@ -218,6 +269,11 @@ def irregular_receipts(turn, case, frames, lit):
               and loss not in set(map(tuple, lit["lava"])), ("Unaccounted source loss", c))
         receipts.append(loss)
     check(len(receipts) == 10, ("Missing ten distinct lava pickup receipts", receipts))
+    if case=="fan":
+        check(any(type(t.get("fanDonors")) is int and t["fanDonors"]>0 for t in traces),
+              "No native oblique run")
+        return dict(pickupSources=receipts, recoveredCenter=False, buriedConversion=False,
+                    **fan_proof(turn,frames,clicks))
     if salvage:
         check(receipts[0] == center and set(receipts[1:]) == donors
               and tuple(clicks[min(clicks)]["target"]) == center
@@ -261,6 +317,8 @@ def verify(turn, rows, changes, events, case="standard"):
     check(live, "No native speedcasting observed")
     for r in live:
         check_plan(r["plan"])
+        if case=="fan":
+            check_fan_plan(turn,r["plan"])
     lit = next((r for r in frames if gate(turn, r)), None)
     check(lit and first["tick"] < lit["tick"] < changes[0]["tick"] <= last["tick"],
           "No verified edge aperture before crossing")
@@ -297,7 +355,7 @@ def trial(proc, epoch, turn, case="standard"):
     cursors = {k: mq.ctl(k)["last"] for k in ("input-log", "events")}
     first = stair.sample(proc, epoch, False)
     check(first is not None, "No pre-campaign sample")
-    first.update(read_scene(turn, observe(turn)), items=field.counts(), seconds=0, plan={})
+    first.update(read_scene(turn, observe(turn), case), items=field.counts(), seconds=0, plan={})
     rows, events, changes = [first], [], []
     after = first["cursor"]
     began = time.monotonic()
@@ -314,7 +372,7 @@ def trial(proc, epoch, turn, case="standard"):
                 status = mq.call("agent.campaign_status")
                 row["compactEdgeTrace"] = status.get("compactEdgeTrace")
                 result = status.get("lastResult") or {}
-                row.update(read_scene(turn, observe(turn)), phase=status["phase"], plan=result.get("next") or {})
+                row.update(read_scene(turn, observe(turn), case), phase=status["phase"], plan=result.get("next") or {})
                 if row["phase"] == "speedcasting":
                     check_plan(row["plan"])
                 if any(row[k] != rows[-1][k] for k in ("water", "cooled", "gate", "lava", "scaffold", "items")):
@@ -380,7 +438,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
     parser.add_argument("--turn", choices=["0", "1", "2", "3", "all"], default="0")
-    parser.add_argument("--case", choices=("standard", "salvage", "deep"), default="standard")
+    parser.add_argument("--case", choices=CASES, default="standard")
     args = parser.parse_args()
 
     def interrupt(signum, frame):
