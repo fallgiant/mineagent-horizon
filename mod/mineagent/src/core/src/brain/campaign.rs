@@ -3979,6 +3979,21 @@ impl Brain {
         {
             goal = Goal::GetTo(p);
             strategy = "approach_trunk";
+        } else if ore_escape && c.stationary_surveys < 2 && c.ore_mouth.is_none()
+            && next.i("nearbyMatches").is_some_and(|n| n >= 2)
+            && !c.ore_surveys.iter().any(|p| p.y < origin.y && horizontal_dist_sqr(*p,origin) <= 25)
+            && let Some(end) = super::prospect::shaft_face(s, w, &ids, &c.ore_surveys)
+            && let Some(moves) = vertical::down(s, w, end,
+                c.stair_exit.as_ref().filter(|(dim,_)| dim == &s.dimension).map(|(_,p)| *p), &ids)
+        {
+            c.trail.observe(s,w,true);
+            if c.stair_exit.as_ref().is_none_or(|(dim,p)| dim != &s.dimension || p.y < origin.y) {
+                c.stair_exit = Some((s.dimension.clone(),origin));
+            }
+            c.last.set("ironFace",true);
+            goal = Goal::Block(end);
+            surface_walk = Some(moves);
+            strategy = "shaft_down";
         } else if let Some((target, action)) = survey_with_depth(s, w, &ids, allow_break, c.heading, &c.ore_surveys, &mut blind_descent) {
             goal = target;
             strategy = action;
@@ -10115,6 +10130,64 @@ mod tests {
             let next=Json::obj().with("kind","scout").with("lookFor",vec!["iron_ore"]);
             b.scout(&mut c,&s,&w,&stage,&next);
             assert_eq!(c.last.s("strategy"),Some(if delta<=5 {"stone_stair"} else {"shaft_down"}),"{}",c.last);
+        }
+    }
+
+    #[test]
+    fn buried_iron_under_the_next_return_tread_gets_a_funded_short_shaft() {
+        // A six-block cluster below the next stair and another seam
+        // west of the landing. The latter used to pull the survey away
+        // for a twelve-block, two-high tunnel.
+        for (dx,dz) in [(1,0),(0,1),(-1,0),(0,-1)] {
+            for case in ["safe","no_place","no_break","spent","wet_side","poor_stock","low_wear","wet_shaft","gravel_cap"] {
+                let (mut b,mut s,mut w)=fixture();
+                s.integrated=true;
+                s.pos.y=38.;
+                let f=s.feet();
+                let p=|x:i32,y:i32,z:i32| f.offset(dx*x-dz*z,y,dz*x+dx*z);
+                for i in 0..=4 {
+                    for y in 0..=2 { w.set(p(0,i+y,-i),"air"); }
+                }
+                for (x,y,z) in [(0,-3,2),(1,-3,2),(0,-4,2),(1,-4,2),(0,-4,3),(1,-4,3),
+                    (-7,1,5),(-7,2,5),(-7,2,6),(-8,2,6)] {
+                    w.set(p(x,y,z),"iron_ore");
+                }
+                s.inventory[0]=Some(Item::new("stone_pickaxe",1));
+                s.inventory[1]=Some(Item::new("cobblestone",if case=="poor_stock"{26}else{27}));
+                match case {
+                    "wet_side"=>w.set(p(1,-3,1),"water"),
+                    "wet_shaft"=>w.set(p(0,-4,0),"lava"),
+                    "gravel_cap"=>w.set(p(0,-1,1),"gravel"),
+                    "low_wear"=>s.inventory[0].as_mut().unwrap().damage=122,
+                    _=>{}
+                }
+                let stage=goal("credits").with("freshWorld",true)
+                    .with("allowPlace",case!="no_place").with("allowBreak",case!="no_break");
+                start(&mut b,&s,&w,stage.clone());
+                let mut c=b.campaign.take().unwrap();
+                c.stair_exit=Some((s.dimension.clone(),p(0,20,-4)));
+                if case=="spent" { c.ore_surveys.push(p(1,-2,1)); }
+                c.ore_surveys.push(p(0,4,-4));
+                c.last=Json::obj();
+                let next=Json::obj().with("kind","scout").with("nearbyMatches",8)
+                    .with("lookFor",vec!["iron_ore","deepslate_iron_ore"]);
+                b.scout(&mut c,&s,&w,&stage,&next);
+                assert_eq!(c.last.b("ironFace")==Some(true),case=="safe","{case} {}",c.last);
+                if case!="safe" {continue;}
+                assert_eq!(b.nav.moves.len(),3);
+                for m in &b.nav.moves {
+                    assert_eq!(m.kind,crate::path::MoveKind::Downward);
+                    assert_eq!(m.breaks,vec![s.feet().down()]);
+                    assert!(vertical::can_cut(&s,&w,m.to));
+                    w.set(m.to,"air");
+                    s.pos=m.to.bottom_center();
+                }
+                let a=goal("resource").with("item","raw_iron").with("allowBreak",true).with("pinnedGather",true);
+                let plan=crate::progression::plan(&s,&w,&b.events,&a);
+                let gather=plan.get("next").unwrap();
+                assert_eq!(gather.s("tool"),Some("baritone.mine"),"{plan}");
+                assert_eq!(gather.get("observedAt"),Some(&Json::from(p(0,-3,2).arr())),"{plan}");
+            }
         }
     }
 

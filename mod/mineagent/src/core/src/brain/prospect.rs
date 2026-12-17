@@ -203,6 +203,107 @@ fn seams(
     targets
 }
 
+// A compact vein two blocks off the shaft may also be the floor of the
+// only direct stair. Stop level with its upper face, leaving one dry wall
+// between player and ore. Shaft safety and scaffold funding are separate
+// campaign checks. The next mission must observe the actual seam again.
+pub(super) fn shaft_face(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    ids: &[&str],
+    recent: &[BlockPos],
+) -> Option<BlockPos> {
+    let f = s.feet();
+    if !ids.contains(&"iron_ore")
+        || !s.integrated
+        || s.creative
+        || s.using_item
+        || s.players
+            .iter()
+            .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        || s.entities.iter().any(|e| {
+            e.is_player
+                || e.short_kind() == "player"
+                || e.alive
+                    && (e.hostile || e.fuse_lit || e.targeting_me)
+                    && e.pos.distance_sqr(s.pos) < 144.
+        })
+        || !s.inventory.iter().take(36).any(|slot| slot.as_ref().is_none_or(|it|
+            it.short() == "raw_iron" && it.count < 64))
+    {
+        return None;
+    }
+    let cost = |b: &crate::blocks::BlockInfo| inventory::best_break_ticks(s, b);
+    let mut ctx = PathContext::new(w, &cost);
+    ctx.allow_water = false;
+    ctx.allow_place = false;
+    let iron = |p| {
+        w.block(p).is_some_and(|b| {
+            ids.contains(&b.id.as_str())
+                && matches!(b.id.as_str(), "iron_ore" | "deepslate_iron_ore")
+                && b.breakable()
+        })
+    };
+    let rock = |p| {
+        w.block(p).is_some_and(|b| {
+            b.full()
+                && b.standable()
+                && !b.falls
+                && !b.unsafe_floor
+                && !b.dangerous
+                && matches!(
+                    b.id.as_str(),
+                    "stone" | "deepslate" | "diorite" | "granite" | "andesite" | "tuff" | "calcite"
+                )
+        })
+    };
+    for depth in 2..=4 {
+        let base = f.offset(0, -depth, 0);
+        for (dx, dz) in AXES {
+            let side = base.offset(dx, 0, dz);
+            let ore = side.offset(dx, 0, dz);
+            if !iron(ore)
+                || !AXES.into_iter().any(|(x, z)| iron(ore.offset(x, 0, z)))
+                || recent
+                    .iter()
+                    .any(|&p| p != f && p.y <= f.y && p.dist_sqr(ore) <= 36)
+                || !rock(side.down())
+                || !footing(w, ore.down())
+                || !dry_sides(w, ore)
+                || ctx.clear_cost(ore) >= INF
+                || cave_exposure(s, w, ore)
+                || ![side, side.up(), ore.up()]
+                    .into_iter()
+                    .all(|p| rock(p) && dry_sides(w, p) && ctx.clear_cost(p) < INF)
+                || !rock(side.up().up())
+                || !rock(ore.up().up())
+                || cave_exposure(s, w, side)
+            {
+                continue;
+            }
+            // Reserve the shaft, both wall cuts, head clearance, one
+            // harvest, and the usual three uses on the actual chosen pick.
+            let item = w
+                .block(ore)
+                .and_then(|b| inventory::best_tool_for(s, &b))
+                .and_then(|i| s.item(i));
+            if item.is_some_and(|it| {
+                matches!(
+                    it.short(),
+                    "stone_pickaxe"
+                        | "copper_pickaxe"
+                        | "iron_pickaxe"
+                        | "diamond_pickaxe"
+                        | "netherite_pickaxe"
+                ) && it.durability_left().is_some_and(|n| n >= depth as u32 + 7)
+            }) {
+                return Some(base);
+            }
+        }
+    }
+    None
+}
+
 // A level approach can bring an entire seam just inside the six-block
 // survey, but the gatherer's bounded route can still miss a buried corner.
 // Line up with it, then permit one perpendicular leg to the lip if it
