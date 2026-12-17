@@ -73,6 +73,13 @@ class PoultryProof(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             lab.verify(*args)
 
+    def test_control_requires_exactly_one_survivor(self):
+        for message in ("Test passed", "Test passed. Count: 2", "Test failed"):
+            with patch.object(lab.field, "cmd", return_value=dict(chat=[message])), self.assertRaises(RuntimeError):
+                lab.verify_control()
+        with patch.object(lab.field, "cmd", return_value=dict(chat=["Test passed. Count: 1"])):
+            lab.verify_control()
+
     def test_event_pagination_and_gaps(self):
         events = trace("flock")[2]
         pages = [dict(epoch="a", truncated=False, events=part) for part in (events[:3], events[3:])]

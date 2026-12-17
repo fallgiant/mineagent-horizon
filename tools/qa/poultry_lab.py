@@ -126,6 +126,12 @@ def verify(case, birds, events, load):
                 smelt=smelts[0], cleaned=done[0])
 
 
+def verify_control():
+    reply = field.cmd(f"execute if entity @e[type=minecraft:chicken,{PEN}]")
+    check(reply.get("chat", [])[-1:] == ["Test passed. Count: 1"],
+          ("Expected exactly one surviving chicken", reply))
+
+
 def trial(proc, epoch, cancelled, case):
     birds = setup(proc, epoch, case)
     cursors = {key: mq.ctl(key)["last"] for key in ("input-log", "events")}
@@ -164,7 +170,7 @@ def trial(proc, epoch, cancelled, case):
     field.server_items("crafting_table", 1)
     if case == "blocked":
         field.expect((X+3, Y, Z), "glass")
-        require_test(f"if entity @e[type=minecraft:chicken,{PEN}]")
+        verify_control()
     return dict(case=case, ticks=row["tick"]-first["tick"], **proof)
 
 
