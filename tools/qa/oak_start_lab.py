@@ -4,6 +4,8 @@ eval "$(agentdesk env)"
 python3 -B tools/qa/bounded.py --mib 2336 --seconds 450 -- python3 -B -u tools/qa/oak_start_lab.py VERSION
 
 Default starts at the original spawn offset on a synthetic grass approach.
+A closed stone perimeter excludes competing FleetLab trees from the visual
+survey. The approach tests target acquisition in an isolated open field.
 --contact isolates the logged fractional pose inside tall grass with a
 stationary sheep nearby, reproducing the daytime rest interruption condition.
 The oak crop is translated. Animals outside it and prior path history are
@@ -61,6 +63,33 @@ def fixture():
     return cells
 
 
+def approach_screen():
+    # The source world is a forest. Its unrelated crowns can be visible
+    # only thirteen blocks north of the synthetic spawn. A 56-block survey
+    # at +0.55 slope reaches at most floor(1.62 + 56 * .55) = 32 above
+    # the start. Clear existing overhangs as well as blocking outside rays.
+    # Each fill stays below the ordinary 32,768-block command limit.
+    for y in (8,16,24,32):
+        yield (-48,y,-40), (18,min(y+7,33),18), "air"
+    for z in (-40,18):
+        yield (-48,0,z), (18,33,z), "stone"
+    for x in (-48,18):
+        yield (x,0,-39), (x,33,17), "stone"
+
+
+def isolate_approach():
+    for low,high,block in approach_screen():
+        field.cmd(f"fill {field.xyz(at(*low))} {field.xyz(at(*high))} {block}")
+        if block == "stone":
+            # Fail closed if the server did not build an entire side.
+            field.ticks(3)
+            expected = {at(x,y,z) for x in range(low[0],high[0]+1)
+                        for y in range(low[1],high[1]+1) for z in range(low[2],high[2]+1)}
+            blocks = mq.ctl("blocks", *at(*low), *at(*high))["blocks"]
+            seen = {tuple(b[:3]) for b in blocks if b[3]=="minecraft:stone"}
+            check(seen == expected, ("Incomplete visual barrier",low,high,len(seen)))
+
+
 def setup(proc, epoch, cancelled, contact):
     field_lab.session(proc, epoch)
     field.reset()
@@ -73,6 +102,8 @@ def setup(proc, epoch, cancelled, contact):
                            ((-48,0,-40),(18,7,18),"air"),
                            ((-10,-6,-10),(10,5,10),"air")]:
         field.cmd(f"fill {field.xyz(at(*low))} {field.xyz(at(*high))} {block}")
+    if not contact:
+        isolate_approach()
     ticks = random_tick_speed()
     field.cmd("gamerule minecraft:random_tick_speed 0")
     check(random_tick_speed() == 0, "Cannot freeze terrain setup")
@@ -116,7 +147,7 @@ def setup(proc, epoch, cancelled, contact):
     if contact:
         check(len(sheep)==4 and min(math.dist(q,pos) for q in sheep)<4, "No close sheep")
     emit("fixture", contact=contact, start=pos, goal=GOAL, cells=len(cells), sheep=sheep,
-         emptyInventory=True, syntheticApproach=True, stationarySheep=True)
+         emptyInventory=True, syntheticApproach=True, stationarySheep=True, screenedApproach=not contact)
     return state["cursor"]
 
 
@@ -151,9 +182,9 @@ def verify(rows, events, contact):
                 check(attempts[p]<=3, ("Repeated oak pin",p))
         if t == "block_mined":
             p = tuple(d["pos"])
-            if cells.get(p,"").startswith("oak_log"):
-                check(attempts[p] and p not in logs, ("Missing oak order",p))
-                logs.append(p)
+            check(cells.get(p,"").startswith("oak_log"), ("Off-fixture acquisition",p))
+            check(attempts[p] and p not in logs, ("Missing oak order",p))
+            logs.append(p)
         if t == "crafting_completed":
             for g in d["completed"]:
                 if g["item"]=="minecraft:oak_planks":
@@ -180,7 +211,9 @@ def trial(proc,epoch,cancelled,contact):
         row = dict(tick=tick, pos=state["position"], hp=state["health"], food=state["food"],
                    day=status["dayTime"] if active else 0, wet=state["inWater"], sleep=status.get("sleepingHead"),
                    items=dict(stock(state)), phase=status.get("phase"),
-                   strategy=(status.get("lastResult") or {}).get("strategy"))
+                   strategy=(status.get("lastResult") or {}).get("strategy"),
+                   destination=(status.get("lastResult") or {}).get("destination"),
+                   surfaceWalk=(status.get("lastResult") or {}).get("surfaceWalk"))
         rows.append(row)
         emit("sample", **row)
         return state["cursor"]

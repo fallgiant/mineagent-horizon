@@ -1,5 +1,6 @@
 """Offline evidence tests for the S23 spawn and tall grass replay."""
 import unittest
+from unittest.mock import patch
 from itertools import product
 
 import oak_start_lab as lab
@@ -23,6 +24,31 @@ def trace(contact):
 
 
 class OakStart(unittest.TestCase):
+    def test_approach_excludes_external_crowns_without_changing_logged_crop(self):
+        barrier=set()
+        for a,b,state in lab.approach_screen():
+            points=set(product(*(range(x,y+1) for x,y in zip(a,b))))
+            self.assertTrue(0<len(points)<=32768)
+            self.assertTrue(all(y>5 or abs(x)>10 or abs(z)>10 for x,y,z in points))
+            if state=="stone":
+                barrier.update(points)
+        for y in range(34):
+            for x in range(-48,19):
+                for z in (-40,18):
+                    self.assertIn((x,y,z),barrier)
+            for z in range(-40,19):
+                for x in (-48,18):
+                    self.assertIn((x,y,z),barrier)
+        with patch.object(lab.field,"cmd"), patch.object(lab.field,"ticks"), patch.object(lab.mq,"ctl",return_value={"blocks":[]}):
+            with self.assertRaisesRegex(RuntimeError,"Incomplete visual barrier"):
+                lab.isolate_approach()
+
+    def test_competing_acquisition_is_not_crop_evidence(self):
+        rows,events=trace(False)
+        events.insert(1,dict(type="block_mined",id=2,data=dict(pos=lab.at(-34,0,-41))))
+        with self.assertRaisesRegex(RuntimeError,"Off-fixture acquisition"):
+            lab.verify(rows,events,False)
+
     def test_both_conditions(self):
         for contact in (False,True):
             rows,events = trace(contact)
