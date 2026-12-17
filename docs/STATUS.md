@@ -2,6 +2,8 @@
 
 The December 18 fleet selector was updated to `native-7ec3f5b-0fc73ded8d3d` with bridge SHA-256 `2e1ad40662b66d74f1e7d5a1b3cc2675bd5daf6360f2be268e06f06e66bfe9cb`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
+The [Nether emergency meal trial](results/dec18/nether-meal-v182.jsonl) on build 182 started with 1.78 health and 10 hunger. In 540 ticks the bot cooked and ate two chickens, recovered its furnace, reached 20 hunger and healed to 2.78 health. This supplied scenario is ineligible for the fresh streak.
+
 Build 179 comes from `42b0657`. The integrated suite reported 1,864 Rust and 1,024 Python tests passing. The stranded desert run had spent 616 seconds on 227 retries. Replaying its food search on this build consumed one sandstone and climbed from Y55 to the surface at Y63 in 8.77 seconds at full health. Separately, the Nether shelf replay ascended from Y66 to Y73 in 31.64 seconds. Both used existing saves and are ineligible for the fresh streak.
 
 The [iron pocket trial](results/dec18/iron-pocket-v176.jsonl) on build 176 reproduced the armor-stage iron survey in 1,875 translated blocks. The bot rejoined the open shaft, placed five server-confirmed cobblestone supports and stepped onto the landing in 110 ticks without taking damage. The surrounding terrain and kit were supplied. The original save replay switched objectives to water on restart and cannot verify the iron fix.
