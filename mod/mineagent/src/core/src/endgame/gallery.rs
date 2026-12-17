@@ -8,6 +8,8 @@ pub(super) struct Trail {
     returning: Option<(BlockPos, u64)>,
     failed: Option<(BlockPos, u64, usize)>,
     pub(super) limited: bool,
+    last_short: Option<(BlockPos, u64)>,
+    cut_short: bool,
 }
 
 impl Trail {
@@ -76,12 +78,59 @@ impl Trail {
 
     pub(super) fn exhausted(&mut self, s: &Snapshot) {
         if self.returning.is_none() {
+            self.cut_short = self.limited;
             self.failed = Some((s.feet(), s.tick, self.retries(s) + 1));
         }
     }
 
     pub(super) fn back(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
         self.retrace(s, w, false)
+    }
+
+    // Repeated unsuccessful searches across the same chasm cost a fresh
+    // retry at every tread. Bundle at most four contiguous, witnessed flat
+    // steps after actually arriving on the last short return. Stop at
+    // junctions so a new sight scan still runs there.
+    fn short_span(&self, s: &Snapshot, w: &dyn BlockView, end: usize) -> usize {
+        let mut from = s.feet();
+        if !self.cut_short
+            || self.retries(s) == 0
+            || self.floors.last() != Some(&from)
+            || !self
+                .last_short
+                .is_some_and(|(p, t)| p == from && s.tick.checked_sub(t).is_some_and(|d| d <= 140))
+        {
+            return 1;
+        }
+        let mut span = 0;
+        for &p in self.floors[..end].iter().rev().take(4) {
+            if p.y != from.y
+                || !(1..=2).contains(&from.dist_sqr(p))
+                || Endgame::room_cue(w, p) != Some(1)
+                || !stronghold_visible(s, w, p.down())
+            {
+                break;
+            }
+            span += 1;
+            // Hidden structure can veto skipping a survey, never supply
+            // a target. Also catch a stair or doorway beside a known floor.
+            if [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(x, z)| {
+                let q = p.offset(x, 0, z);
+                w.block(q).is_none_or(|b| b.id.ends_with("_door"))
+                    || [-1, 0, 1].into_iter().any(|dy| {
+                        let side = q.offset(0, dy, 0);
+                        match Endgame::room_cue(w, side) {
+                            Some(0) => true,
+                            Some(1) => !self.known(side) && !self.floors.contains(&side),
+                            _ => false,
+                        }
+                    })
+            }) {
+                break;
+            }
+            from = p;
+        }
+        span.max(1)
     }
 
     pub(super) fn retrace(
@@ -105,8 +154,13 @@ impl Trail {
         } else {
             [12, 8, 5, 3, 2, 1]
         };
-        for i in order {
-            if i >= end && i != 12 {
+        let span = if nearest {
+            self.short_span(s, w, end)
+        } else {
+            1
+        };
+        for i in (span > 1).then_some(span).into_iter().chain(order) {
+            if i >= end && i != 12 && i != span {
                 continue;
             }
             let Some(&to) = self.floors[..end].get(end.saturating_sub(i)) else {
@@ -117,6 +171,14 @@ impl Trail {
             }
             if let Some((tool, args)) = checked_leg(s, w, to, false, |route| {
                 route.moves.len() <= 18
+                    && (span == 1
+                        || i != span
+                        || route.moves.len() == span
+                            && route
+                                .moves
+                                .iter()
+                                .zip(self.floors[..end].iter().rev())
+                                .all(|(m, p)| m.to == *p))
                     && route.moves.iter().all(|m| {
                         !s.entities.iter().any(|e| {
                             e.alive
@@ -125,6 +187,8 @@ impl Trail {
                         })
                     })
             }) {
+                self.last_short =
+                    (nearest && self.cut_short && self.retries(s) > 0).then_some((to, s.tick));
                 self.failed = None;
                 self.returning = Some((to, s.tick));
                 return Some((tool, args.with("galleryReturn", true)));
@@ -312,6 +376,61 @@ mod tests {
                 assert_eq!(a.b(k), Some(false));
             }
             assert_eq!(policy.gallery.retries(&s), 0);
+        }
+    }
+
+    #[test]
+    fn repeated_chasm_budget_returns_stop_at_unseen_turns_and_changed_treads() {
+        for case in [
+            "straight",
+            "door",
+            "side",
+            "stair",
+            "wet",
+            "timeout",
+            "not_limited",
+        ] {
+            let mut trail = Trail::default();
+            let mut s = Snapshot {
+                tick: 1,
+                on_ground: true,
+                ..Default::default()
+            };
+            let mut w = GridWorld::flat();
+            let at = |x| BlockPos::new(x, 64, 0);
+            for x in 0..=7 {
+                w.set(at(x).down(), "stone_bricks");
+                s.pos = at(x).bottom_center();
+                trail.observe(&s, &w);
+            }
+            trail.limited = true;
+            trail.exhausted(&s);
+            s.tick += 40;
+            let (_, first) = trail.retrace(&s, &w, true).unwrap();
+            assert_eq!(first.i("x"), Some(6));
+            s.pos = at(6).bottom_center();
+            s.tick += 6;
+            trail.observe(&s, &w);
+            match case {
+                "door" => w.set(at(4).offset(0, 0, 1), "iron_door"),
+                "side" => w.set(at(4).offset(0, -1, 1), "stone_bricks"),
+                "stair" => w.set(at(4).offset(0, 0, 1), "stone_bricks"),
+                "wet" => w.set(at(4), "water"),
+                "timeout" => s.tick += 150,
+                "not_limited" => trail.limited = false,
+                _ => {}
+            }
+            trail.exhausted(&s);
+            s.tick += 40;
+            let (_, next) = trail.retrace(&s, &w, true).unwrap();
+            let expected = match case {
+                "straight" => 2,
+                "door" | "side" | "stair" => 4,
+                _ => 5,
+            };
+            assert_eq!(next.i("x"), Some(expected), "{case}");
+            assert_eq!(next.b("allowBreak"), Some(false));
+            assert_eq!(next.b("allowPlace"), Some(false));
         }
     }
 
