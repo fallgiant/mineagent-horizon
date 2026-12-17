@@ -15,6 +15,61 @@ fn walker(e: &EntityInfo) -> bool {
         .is_some_and(|item| item.ends_with("trident"))
 }
 
+// A frame or low opening can hide the bowman's eye while leaving
+// a charged torso hit available. Prove contact from this exact stance.
+// A witness is valid for one observation and never authorizes pursuit.
+fn archer_contact(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
+    if !archer(e)
+        || !s.automatic_threat(e)
+        || !s.integrated
+        || !s.on_ground
+        || !e.pos.is_finite()
+        || e.pos.distance_sqr(s.pos) > 16.
+        || !matches!(e.short_kind(), "skeleton" | "stray" | "parched" | "bogged")
+        || s.health < 16.
+        || s.food < 12
+        || s.eye_in_water
+        || s.entities
+            .iter()
+            .any(|other| other.is_player || other.short_kind() == "player")
+        || !s
+            .players
+            .iter()
+            .all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+        || !s.held().is_some_and(|it| {
+            (it.short().ends_with("_axe") || it.short().ends_with("_sword"))
+                && it.durability_left().is_some_and(|d| d > 0)
+                && e.health.is_some_and(|h| {
+                    h > 0. && f64::from(h) <= 0.90 * inventory::attack_damage(&it.id)
+                })
+        })
+        || !w.block(s.feet().down()).is_some_and(|b| {
+            b.full()
+                && b.standable()
+                && !b.falls
+                && !b.dangerous
+                && !b.unsafe_floor
+                && b.fluid == crate::blocks::Fluid::None
+        })
+        || ![s.feet(), s.feet().up()].into_iter().all(|q| {
+            w.block(q)
+                .is_some_and(|b| b.is_air() || b.id == "nether_portal")
+        })
+        || incoming_arrow(s, w).is_some()
+    {
+        return false;
+    }
+    let reach = if s.entity_reach > 0. {
+        s.entity_reach.min(3.)
+    } else {
+        3.
+    };
+    hitbox_contact(&e.aabb(), s.eye(), reach, |p| {
+        line_of_sight(w, s.eye(), p) && clear_entity_ray(s, e.id, p)
+    })
+    .is_some()
+}
+
 // A lone unarmed drowned can stay just below a one-block-wide beach.
 // Hold the supported bank for contact, never path down to the mob.
 fn shore_guard(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
@@ -44,7 +99,7 @@ fn shore_guard(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
 pub(super) fn guarded_spacing(s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, yaw: f32) -> bool {
     let offset = t.pos.sub(s.pos);
     let facing = view_vector(yaw, 0.);
-    if !s.blocking
+    if archer(t) || !s.blocking
         || !s.on_ground
         || s.attack_strength >= 0.84
         || s.vel.horizontal_length() > 0.16
@@ -179,6 +234,7 @@ pub(super) struct Defense {
     // Only valid for the observation on which the mission yielded input.
     selected: Option<(u64, i32)>,
     pub(super) hold_bank: bool,
+    finish_archer: bool,
     attempt: Option<(i32, u64, Option<f32>)>,
     spider_swing: Option<(u64, i32, String, f32)>,
 }
@@ -211,7 +267,7 @@ impl Defense {
         let (tick, id) = self.selected?;
         let e = s.entity(id)?;
         (tick == s.tick && !e.is_player && s.automatic_threat(e)
-            && (walker(e) || self.hold_bank && e.short_kind() == "enderman")).then_some(id)
+            && (walker(e) || self.finish_archer && archer(e) || self.hold_bank && e.short_kind() == "enderman")).then_some(id)
     }
 
     pub(super) fn take<'a>(&mut self, s: &'a Snapshot) -> Option<&'a EntityInfo> {
@@ -229,6 +285,7 @@ impl Combat {
         retreat: f32,
     ) -> bool {
         self.survival.selected = None;
+        self.survival.finish_archer = false;
         self.survival.hold_bank = false;
         if !self.self_defense
             || self.order.is_some()
@@ -273,8 +330,12 @@ impl Combat {
         }
         // Acquire before the first hit and retain the target through
         // knockback. Workshop interruption keeps its ordinary radius.
+        let can_finish=shield && armor>=10;
         let Some(id) = detect(s, w, if prepared { 7. } else { 5.5 })
-            .or_else(|| self.survival.knocked_back_spider(s, w)) else {
+            .or_else(|| self.survival.knocked_back_spider(s, w))
+            .or_else(|| if can_finish {
+                s.entities.iter().find(|e| archer_contact(s,w,e)).map(|e|e.id)
+            } else {None}) else {
             return false;
         };
         let Some(e) = s.entity(id) else {
@@ -319,6 +380,7 @@ impl Combat {
         }
         self.survival.selected = Some((s.tick, id));
         self.survival.hold_bank = shore;
+        self.survival.finish_archer = can_finish && archer_contact(s,w,e);
         true
     }
 }
@@ -391,6 +453,70 @@ mod tests {
             assert!(!Combat::exposed_to_bow(&s, &w));
             assert_eq!(incoming(&s, &w), None);
         }
+    }
+
+    #[test]
+    fn shielded_survivor_finishes_the_skeleton_on_the_portal_step_without_a_second_jump() {
+        struct NoTrust;
+        impl Trust for NoTrust {
+            fn trusted_player(&self, _: &str) -> bool {
+                false
+            }
+        }
+        let (mut c, mut s, mut w) = equipped();
+        s.integrated = true;
+        s.food = 18;
+        s.inventory[0] = Some(Item::new("stone_axe", 1));
+        s.inventory[40] = Some(Item::new("shield", 1));
+        s.entities[0].kind = "minecraft:skeleton".into();
+        s.entities[0].pos = Vec3::new(0.5, 64., 2.25);
+        s.entities[0].health = Some(6.5);
+        s.pos.y += 1.;
+        w.set(s.feet().down(), "obsidian");
+        w.set(s.feet(), "nether_portal");
+        w.set(s.feet().up(), "nether_portal");
+        s.attack_strength = 1.;
+        for tick in 1..=6 {
+            s.tick = tick;
+            s.millis = 50 * tick;
+            assert!(c.prepare_defense(&s, &w, 9.));
+            assert_eq!(c.survival.walker_this_tick(&s), Some(123));
+            let ctrl = c.tick(&s, &w, &NoTrust).unwrap();
+            assert!(!ctrl.jump && !ctrl.moving());
+            if ctrl.attack_click {
+                return;
+            }
+        }
+        panic!("no charged follow-up");
+    }
+
+    #[test]
+    fn single_hit_archer_contact_requires_real_health_visibility_and_shield() {
+        let (mut c, mut s, mut w) = equipped();
+        s.integrated = true;
+        s.inventory[0] = Some(Item::new("stone_axe", 1));
+        s.inventory[40] = Some(Item::new("shield", 1));
+        s.entities[0].kind = "minecraft:skeleton".into();
+        s.entities[0].pos.z = 3.31;
+        s.entities[0].health = Some(6.5);
+        let cover = s.feet().offset(0, 1, 2);
+        w.set(cover, "obsidian");
+        assert!(!line_of_sight(&w, s.eye(), s.entities[0].eye()));
+        assert!(c.prepare_defense(&s, &w, 9.));
+        assert_eq!(c.survival.walker_this_tick(&s), Some(123));
+        w.set(cover.down(), "obsidian");
+        assert!(!c.prepare_defense(&s, &w, 9.));
+        w.set(cover.down(), "air");
+        for hp in [None, Some(20.), Some(0.)] {
+            s.entities[0].health = hp;
+            assert!(!c.prepare_defense(&s, &w, 9.));
+        }
+        s.entities[0].health = Some(6.5);
+        s.offhand_cooldown = true;
+        assert!(!c.prepare_defense(&s, &w, 9.));
+        s.offhand_cooldown = false;
+        s.millis += 6100;
+        assert!(!c.prepare_defense(&s, &w, 9.), "real timeout still wins");
     }
 
     #[test]
