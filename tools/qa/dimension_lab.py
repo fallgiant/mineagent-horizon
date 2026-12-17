@@ -35,6 +35,7 @@ restoration and client exit can pass. No retries or attachment to a running lab.
 import argparse
 from collections import Counter
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -239,7 +240,76 @@ def verify(rows, suite, epoch):
     return "supplied_minimal_end_win" if minimal else "supplied_end_win"
 
 
+def cycle_geometry(row):
+    """Comparisons only. Controller, contact and status observations can differ by ticks.
+
+    Dragon parts are the observed base positions, just as in cycle::opportunity.
+    Bed offsets use the planned head center, not a claim that a bed still exists.
+    Neither these distances nor the ground sample prove a safe click.
+    """
+    def point(v):
+        return (isinstance(v, list) and len(v) == 3
+                and all(type(n) in (int, float) and abs(n) <= 3e7 for n in v))
+
+    def tick(n):
+        return n if type(n) is int and n >= 0 else None
+
+    try:
+        dragon = row.get("dragon") or {}
+        phase = dragon.get("phase")
+        if type(phase) is not int or phase not in (2, 3, *end_arena.PERCH):
+            return None
+        obs = row.get("observations") or {}
+        cycle = row.get("dragonCycle") or {}
+        sample = row.get("_cycleParts") or {}
+        native_phase = sample.get("phase")
+        geometry = dict(contactTick=tick(sample.get("tick")), statusTick=tick(obs.get("clientTick")),
+                        contactPhase=native_phase if type(native_phase) is int and 0 <= native_phase <= 10 else None,
+                        grounded=obs.get("grounded") if type(obs.get("grounded")) is bool else None)
+        head, foot = cycle.get("head"), cycle.get("foot")
+        pos = obs.get("pos")
+        floor = row.get("floor")
+        if point(pos):
+            f = [math.floor(n) for n in pos]
+            support = [f[0], f[1]-1, f[2]]
+            if isinstance(floor, list):
+                for block in floor[:4]:
+                    if isinstance(block, list) and len(block) == 4 and block[:3] == support:
+                        geometry["support"] = {"minecraft:bedrock":"bedrock", "minecraft:end_stone":"end_stone",
+                                               "minecraft:obsidian":"obsidian"}.get(block[3], "other")
+                        break
+            fire = (obs.get("podium") or {}).get("fire")
+            if isinstance(fire, list) and max(abs(f[0]), abs(f[2])) <= 4:
+                geometry["fireAtFeet"] = f in fire
+        if point(head) and point(foot) and math.dist(head,foot) == 1 and head[1] == foot[1]:
+            center = [n+0.5 for n in head]
+            pick = obs.get("aimedBlock")
+            if point(pick):
+                geometry["aim"] = "foot" if pick == foot else "head" if pick == head else "other"
+        else:
+            center = None
+        for name in ("head", "neck"):
+            part = sample.get(name)
+            if not point(part) or geometry["contactTick"] is None:
+                continue
+            data = dict(pos=[round(x,3) for x in part])
+            if center is not None:
+                delta = [x-y for x,y in zip(part,center)]
+                data.update(bedDistance=round(math.dist(part,center),3), vertical=round(delta[1],3),
+                            along=round(sum(d*(a-b) for d,a,b in zip(delta,head,foot)),3),
+                            across=round(delta[0]*(head[2]-foot[2])-delta[2]*(head[0]-foot[0]),3))
+            geometry[name] = data
+        return geometry
+    except (TypeError, AttributeError, OverflowError, ValueError):
+        return None
+
+
 def emit(row, suite, epoch):
+    if suite == "cycle" and row.get("event") == "sample":
+        geometry = cycle_geometry(row)
+        row = {k:v for k,v in row.items() if k != "_cycleParts"}
+        if geometry is not None:
+            row["cycleGeometry"] = geometry
     tags = dict(suite=suite, instance=SUITES[suite][0], epoch=epoch, supplied=True, creditsEligible=False)
     check(all(k not in row or (type(row[k]) is type(v) and row[k] == v) for k, v in tags.items()),
           "Conflicting evidence scope")

@@ -674,6 +674,33 @@ class DragonContact:
             return None
 
 
+def cycle_parts(boss, combat):
+    """Reuse this sample's combat receipt. Only the two matched dragon parts."""
+    root = boss.get("id")
+    if (type(root) is not int or root <= 0 or type(boss.get("phase")) is not int
+            or boss["phase"] not in (2, 3, *PERCH)):
+        return {}
+    contact = combat.get("dragonContact")
+    if not isinstance(contact, dict) or type(contact.get("tick")) is not int or contact["tick"] < 0:
+        return {}
+    parts = contact.get("parts")
+    if not isinstance(parts, list) or len(parts) > 9:
+        return {}
+    data = dict(tick=contact["tick"])
+    if type(contact.get("phase")) is int and 0 <= contact["phase"] <= 10:
+        data["phase"] = contact["phase"]
+    for offset, name in enumerate(("head", "neck"), 1):
+        hits = [p for p in parts if isinstance(p, dict)
+                and type(p.get("id")) is int and p["id"] == root+offset]
+        if len(hits) != 1:
+            continue
+        pos = hits[0].get("pos")
+        if (isinstance(pos, list) and len(pos) == 3
+                and all(type(x) in (int,float) and abs(x) <= 3e7 for x in pos)):
+            data[name] = [round(x,4) for x in pos]
+    return {"_cycleParts": data}
+
+
 class CycleStop:
     """Latch a disqualification, never a provisional success or transient hazard."""
     def __init__(self, recorder):
@@ -831,7 +858,7 @@ def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False, arrival
              targetId=combat.get('targetId'), selfDefense=combat.get('selfDefense'),
              attackState=combat.get('attackState'),
              observations=diagnostics(status, p, c.get('lastResult'), podium),
-             **(dict(dragonContact=contact.sample(boss, c.get('lastResult'), combat)) if contact else {}))
+             **(dict(dragonContact=contact.sample(boss, c.get('lastResult'), combat)) if contact else cycle_parts(boss, combat)))
         early = stop_failed is not None and stop_failed.update(elapsed, cleared, c.get('dragonCycle'))
         # Screen and campaign replies are sampled from different ticks.
         # Keep auditing during a bounded handoff between the two.

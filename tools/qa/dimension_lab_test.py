@@ -102,6 +102,62 @@ def iron_rows(pre=False):
     return rows
 
 
+class CycleGeometry(unittest.TestCase):
+    def sample(self):
+        return dict(event="sample", dragon=dict(id=289, phase=3), floor=[[0,61,-1,"minecraft:bedrock"]],
+                    dragonCycle=dict(foot=[2,63,2],head=[2,63,3]),
+                    observations=dict(clientTick=5322, pos=[0.26,62.,-0.91], grounded=True,
+                                      aimedBlock=[2,63,2], podium=dict(fire=[[0,62,-1]])))
+
+    def test_existing_parts_only_and_different_clocks(self):
+        row = self.sample()
+        combat = dict(dragonContact=dict(tick=5327, phase=5, held="private",
+                      parts=[dict(id=291,pos=[2.5,63.5,2.5]),dict(id=290,pos=[5.5,67.5,3.5]),
+                             dict(id=292,pos=[100,99,77]),dict(id=289,pos=[1,2,3])]))
+        with patch.object(lab.end_arena,"call",side_effect=AssertionError), patch.object(
+                lab.end_arena,"ctl",side_effect=AssertionError):
+            row.update(lab.end_arena.cycle_parts(row["dragon"],combat))
+            output=io.StringIO()
+            with redirect_stdout(output):
+                lab.emit(row,"cycle","epoch")
+        event=json.loads(output.getvalue())
+        self.assertNotIn("_cycleParts",event)
+        self.assertNotIn("private",output.getvalue())
+        self.assertTrue(event["supplied"])
+        self.assertFalse(event["creditsEligible"])
+        data=event["cycleGeometry"]
+        self.assertEqual((data["contactTick"],data["statusTick"],data["contactPhase"]),(5327,5322,5))
+        self.assertEqual(data["head"],dict(pos=[5.5,67.5,3.5],bedDistance=5.,vertical=4.,along=0.,across=3.))
+        self.assertEqual(data["neck"]["along"],-1.)
+        self.assertEqual(data["aim"],"foot")
+        self.assertEqual(data["support"],"bedrock")
+        self.assertTrue(data["fireAtFeet"])
+        self.assertNotIn("cycleGeometry",row)
+
+    def test_missing_ambiguous_and_malformed_parts_never_substitute_root(self):
+        row=self.sample()
+        part=dict(id=290,pos=[2,3,4])
+        for parts in ([part,part],[dict(id=289,pos=[1,2,3])],[dict(id=290,pos=[True,1,0])],
+                      [dict(id=290,pos=[0,1,float("nan")])], [part]*10, None):
+            combat=dict(dragonContact=dict(tick=5327,parts=parts))
+            row.update(lab.end_arena.cycle_parts(row["dragon"],combat))
+            self.assertNotIn("head",lab.cycle_geometry(row))
+        row["dragon"]["phase"]=4
+        self.assertIsNone(lab.cycle_geometry(row))
+        self.assertFalse(lab.end_arena.cycle_parts(row["dragon"],dict(dragonContact=dict(tick=5,parts=[part]))))
+
+    def test_perch_without_planned_bed_retains_position_only(self):
+        row=self.sample()
+        row.update(dragonCycle={},observations={},dragon=dict(id=7,phase=6),
+                   _cycleParts=dict(tick=1,head=[1,2,3]))
+        data=lab.cycle_geometry(row)
+        self.assertEqual(data["head"],dict(pos=[1,2,3]))
+        self.assertNotIn("neck",data)
+        self.assertNotIn("support",data)
+        self.assertNotIn("fireAtFeet",data)
+        self.assertNotIn("aim",data)
+
+
 class Cycle(unittest.TestCase):
     def test_iron_replay(self):
         for pre, result in ((True, "zero_cycle"), (False, "one_cycle")):
