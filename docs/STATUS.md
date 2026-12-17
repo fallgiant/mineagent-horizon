@@ -32,6 +32,8 @@ All listed trials were stopped by the test coordinator and recorded as failures.
 
 ## December 17 replay evidence
 
+On `39b86ebd5b1d`, [packed gallery](results/dec17/fortress_stock2.jsonl) started with two free inventory slots and four supplied pearls. Four blaze kills yielded two collected rods, four powder and four eyes in 88.515 seconds. Both drops were on open floor. The [pursuit test](results/dec17/pursuit5.jsonl) started with a stone axe equipped and 12.72 health. The bot hit a zombie and retreated 8.94 blocks without taking damage. Earlier runs with an empty selected slot escaped without hitting. Both scenarios use supplied equipment and are excluded from credits.
+
 Trial 30 resumed on `1fa936a1f807` for an eight-minute diagnostic. Within ten seconds the bot ate, climbed the supported gravel and cut a return step. It reached the surface, collected wool, obtained water and made flint and steel before returning to mining. The replay timed out while crafting. Reloading closed the original screen, so this replay only verifies terrain recovery. The unattended inventory close is covered by a separate regression test.
 
 The supplied [fortress hunt](../tools/qa/fortress_hunt_lab.py) on `1fa936a1f807` reached a real spawner and recorded a kill on both rise (78.926 seconds) and bend (73.432 seconds). Minimum health was 17.5 in each trial. Neither kill dropped a rod.
