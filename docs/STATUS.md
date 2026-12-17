@@ -1,6 +1,6 @@
 # Horizon MineAgent verification
 
-The December 17 fleet selector was updated to `native-7ec3f5b-9d349f95093b` with bridge SHA-256 `919702b07d030a0db74ddd0f78878c81c6d66d24ae640d12405761cde132fc9e`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
+The December 17 fleet selector was updated to `native-7ec3f5b-141ddc2e52f3` with bridge SHA-256 `c40f2db1992e38e30d82b98c1868b9deafd03d168367b57e26d9acb5479330bc`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 ## Completion requires three consecutive unassisted wins
 
@@ -18,6 +18,10 @@ python3 -B tools/qa/credits_streak.py --audit /absolute/path/to/streak-xxxxxxxx/
 Keep qualifying games at normal speed. On this build the local server and client have separate clocks. A higher server tick rate changes the number of client decisions per server tick, and mission deadlines use elapsed wall time.
 
 ## December 17 replay evidence
+
+On `141ddc2e52f3` both [bottom repairs](results/dec17/ruined_portal2.jsonl) and a [rotated side repair](results/dec17/ruined_portal3.jsonl) used precisely the supplied obsidian and reached the Nether. The first audit rejected the transition. The revised audit requires one native dimension change stop during transit and retains the event history. The original attempt remains a failure.
+
+The preceding fresh survival trial on `d9a4f49bee32` lost its Wayland connection after 2,264 seconds during a lava search. It counts as a failed series. No credits were observed.
 
 On `9d349f95093b` the [beach exit](results/dec17/beach_forage1.jsonl) covered 9.22 blocks in 44 ticks without swimming or damage. [Paired forty-block runs](results/dec17/sprint_pair1.jsonl) measured 5.61 blocks per second sprinting and 4.32 walking, saving 1.71 seconds at 20 TPS. The [funded batch](results/dec17/bank_meal1.jsonl) cooked two mutton and recovered the furnace. [Insufficient fuel](results/dec17/bank_meal2.jsonl) and [insufficient food](results/dec17/bank_meal3.jsonl) both skipped cooking. All five are supplied replays.
 
