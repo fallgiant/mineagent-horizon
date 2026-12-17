@@ -1,5 +1,5 @@
-//! Optional scouting shortcuts. A missed jump must leave a dry one-step
-//! climb back out. Normal navigation and explicitly planned jumps use the
+//! Optional scouting shortcuts. A missed jump must leave a dry route
+//! back out in single-block steps. Normal navigation and explicitly planned jumps use the
 //! general movement rules instead.
 use super::{Move, MoveKind};
 use crate::{
@@ -52,8 +52,19 @@ fn stable(b: &BlockInfo) -> bool {
         )
 }
 
+fn open(b: &BlockInfo) -> bool {
+    b.passable()
+        && b.fluid == Fluid::None
+        && !b.unsafe_floor
+        && (b.is_air()
+            || matches!(
+                b.id.as_str(),
+                "short_grass" | "tall_grass" | "fern" | "large_fern"
+            ))
+}
+
 // Called during search and again before takeoff, never in mid-flight.
-pub(super) fn clear(w: &dyn BlockView, m: &Move) -> bool {
+pub(super) fn clear(w: &dyn BlockView, m: &Move, max_fall: i32) -> bool {
     let x = m.to.x - m.from.x;
     let z = m.to.z - m.from.z;
     let width = x.abs() + z.abs();
@@ -67,31 +78,62 @@ pub(super) fn clear(w: &dyn BlockView, m: &Move) -> bool {
         return false;
     }
     let (dx, dz) = (x.signum(), z.signum());
+    // At most five rows with two shoulders each. Validate the entire
+    // footprint before checking if a slip can be recovered without edits.
+    let mut depths = [0_i32; 15];
     for i in 0..=width + 1 {
         let center = m.from.offset(i * dx, 0, i * dz);
         let gap = i > 0 && i < width;
         for side in [0, -1, 1] {
             let p = center.offset(side * dz, 0, -side * dx);
-            let Some(b) = w.block(p.down()) else {
-                return false;
-            };
-            if side == 0 && gap != b.is_air() {
-                return false;
-            }
-            if b.is_air() {
-                if !w.block(p.down().down()).is_some_and(|v| stable(&v)) {
+            let mut depth = 0;
+            loop {
+                let Some(b) = w.block(p.offset(0, -1 - depth, 0)) else {
+                    return false;
+                };
+                if stable(&b) {
+                    break;
+                }
+                if !open(&b) || depth >= max_fall.min(2) {
                     return false;
                 }
-            } else if !stable(&b) {
+                depth += 1;
+            }
+            if side == 0 && gap != (depth > 0) {
                 return false;
             }
+            depths[(3 * i + side + 1) as usize] = depth;
             let height = if side == 0 { 4 } else { 3 };
-            if !(0..height).all(|h| w.block(p.offset(0, h, 0)).is_some_and(|b| b.is_air())) {
+            if !(0..height).all(|h| w.block(p.offset(0, h, 0)).is_some_and(|b| open(&b))) {
                 return false;
             }
         }
     }
-    true
+    // Flood back from the landing, never relying on diagonal corner cuts,
+    // digging a stair or any cells outside the inspected strip.
+    let len = ((width + 2) * 3) as usize;
+    let mut queue = [0usize; 15];
+    let start = (3 * width + 1) as usize;
+    queue[0] = start;
+    let mut seen = 1u16 << start;
+    let (mut head, mut tail) = (0, 1);
+    while head < tail {
+        let i = queue[head];
+        head += 1;
+        for j in [i.wrapping_sub(3), i + 3, i.wrapping_sub(1), i + 1] {
+            if j >= len
+                || seen & (1 << j) != 0
+                || (i % 3).abs_diff(j % 3) > 1
+                || depths[i].abs_diff(depths[j]) > 1
+            {
+                continue;
+            }
+            seen |= 1 << j;
+            queue[tail] = j;
+            tail += 1;
+        }
+    }
+    tail == len
 }
 
 #[cfg(test)]
@@ -177,6 +219,42 @@ mod tests {
                 .moves
                 .iter()
                 .all(|m| m.kind != MoveKind::Parkour)
+        );
+    }
+
+    #[test]
+    fn grassy_dip_needs_a_verified_stair_out_and_permission() {
+        let (mut w, origin, end) = ditch(1, 0, 3);
+        for side in -1..=1 {
+            w.set(origin.offset(1, -2, side), "air");
+            w.set(origin.offset(1, -1, side), "tall_grass");
+            w.set(origin.offset(1, 0, side), "tall_grass");
+            w.set(origin.offset(3, 0, side), "short_grass");
+        }
+        let mut ctx = context(&w);
+        ctx.max_fall = 2;
+        let route = plan(&ctx, origin, &Goal::Block(end), 256);
+        assert!(
+            route.complete && route.moves.len() == 1,
+            "{}",
+            route.summary()
+        );
+        let jump = &route.moves[0];
+        assert_eq!(jump.kind, MoveKind::Parkour);
+        assert!(!context(&w).valid_step(jump));
+        for side in -1..=1 {
+            w.set(origin.offset(2, -2, side), "air");
+        }
+        let mut blocked = context(&w);
+        blocked.max_fall = 2;
+        assert!(!blocked.valid_step(jump));
+        assert!(
+            plan(&blocked, origin, &Goal::Block(end), 256)
+                .moves
+                .iter()
+                .all(
+                    |m| (m.from != origin || m.kind != MoveKind::Parkour) && m.from.y - m.to.y <= 1
+                )
         );
     }
 

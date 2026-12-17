@@ -250,7 +250,7 @@ impl<'a> PathContext<'a> {
     }
 
     fn push(&self, out: &mut Vec<Move>, mut m: Move) {
-        if self.surface_parkour && m.kind == MoveKind::Parkour && !super::surface::clear(self.world, &m) {
+        if self.surface_parkour && m.kind == MoveKind::Parkour && !super::surface::clear(self.world, &m, self.max_fall) {
             return;
         }
         if m.cost < INF {
@@ -309,7 +309,8 @@ impl<'a> PathContext<'a> {
                     }
                     Some(b) if b.passable() => {
                         if self.standable(c.down()) {
-                            if n.y - c.y <= self.max_fall {
+                            // The extra depth is for missed jumps with a verified exit only.
+                            if n.y - c.y <= self.max_fall && (!self.surface_parkour || n.y - c.y <= 1) {
                                 landed = Some((c, false));
                             }
                             break;
@@ -475,12 +476,12 @@ impl<'a> PathContext<'a> {
             MoveKind::Fall | MoveKind::Descend => {
                 let drop = m.from.y - m.to.y;
                 let landing = self.allow_water && self.is_water(m.to) && drop <= self.max_fall_water
-                    || self.standable(floor) && drop <= self.max_fall;
+                    || self.standable(floor) && drop <= self.max_fall && (!self.surface_parkour || drop <= 1);
                 landing && (m.to.y + 2..=m.from.y + 1)
                     .all(|y| clear(BlockPos::new(m.to.x, y, m.to.z)))
             }
             MoveKind::Parkour => {
-                if self.surface_parkour && (!self.allow_parkour || !super::surface::clear(self.world, m)) {
+                if self.surface_parkour && (!self.allow_parkour || !super::surface::clear(self.world, m, self.max_fall)) {
                     return false;
                 }
                 if !self.standable(m.from.down()) || !self.standable(floor) || (m.sprint && !self.allow_sprint) { return false; }
