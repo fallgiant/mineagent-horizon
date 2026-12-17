@@ -2038,7 +2038,10 @@ impl Brain {
                         let protect = credits && next.s("kind")==Some("fortress")
                             && next.b("freshWorld")==Some(true)
                             && matches!(s.dimension.as_str(),"the_nether"|"minecraft:the_nether");
-                        let route = if protect {
+                        let crossing = protect && c.sea.underway(s);
+                        let route = if crossing {
+                            Some(("game.get_state".into(), Json::obj()))
+                        } else if protect {
                             let step = c.gold.next(s,w,&next);
                             if step.is_some() { c.last.set("strategy","protective_gold"); }
                             step

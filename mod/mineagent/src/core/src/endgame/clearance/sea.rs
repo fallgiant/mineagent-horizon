@@ -163,6 +163,13 @@ impl Crossing {
         None
     }
 
+    // As soon as the first supports appear the generic fortress survey can
+    // see a route back to the gate. Keep ownership until the verified shelf.
+    pub(crate) fn underway(&self, s: &Snapshot) -> bool {
+        !self.reached && ready(s) && self.route.contains(&s.feet())
+            && self.route.last() != Some(&s.feet())
+    }
+
     pub(crate) fn next(&mut self, s: &Snapshot, w: &dyn BlockView, back: bool) -> Option<Move> {
         if !ready(s) || !s.on_ground {
             return None;
@@ -297,6 +304,7 @@ mod tests {
                 .next(&s, &w, false)
                 .unwrap_or_else(|| panic!("stopped at {:?}, route {:?}", s.feet(), a.route));
             assert!(a.valid(&s, &w, &m));
+            assert!(a.underway(&s));
             assert!(m.breaks.is_empty());
             s.on_fire = true;
             assert!(!a.valid(&s, &w, &m));
@@ -313,6 +321,7 @@ mod tests {
             }
         }
         assert_eq!(s.feet(), BlockPos::new(10, 40, -2));
+        assert!(!a.underway(&s));
         assert!(a.next(&s, &w, false).is_none());
         for tick in 80..160 {
             s.tick = tick;
