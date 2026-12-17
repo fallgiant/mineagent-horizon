@@ -1013,6 +1013,30 @@ impl<'a> Survey<'a> {
             && self.iron_fuel_ticks(2, 0).is_some_and(|ticks| ticks < 200)
     }
 
+    // A single cooked steak or porkchop can send the first kitchen
+    // straight down to iron. Budget for the two cold iron loads *and*
+    // the shield instead of treating the six shield boards as fuel.
+    // This only widens an optional visible-trunk check, never starts
+    // a dedicated timber survey or displaces a real stone gather.
+    fn starter_bill_short(&self) -> bool {
+        let s = self.s;
+        if !self.fast_credits || !self.pinned || !self.survey_lakes
+            || !matches!(self.tier,1 | 2) || s.health < 20. || s.food != 20
+            || !self.pickup_safe() || s.damage_taken > 0. || s.gliding
+            || s.count("crafting_table") == 0 || s.count("shield") + s.count("iron_chestplate")
+                + s.count("iron_ingot") + s.count("raw_iron") + s.count("furnace") > 0
+        { return false; }
+        let iron = 8 + 1 + self.lake_iron();
+        let meals = if self.prepared_food() >= TRAVEL_MINIMUM { 0 }
+            else { (s.count("beef") + s.count("porkchop")).clamp(1,2) };
+        let sticks = if self.tier == 1 { 6u32 } else { 2 };
+        let boards = 6 + 2 * sticks.saturating_sub(s.count("stick")).div_ceil(4);
+        let loads = iron / 8;
+        let coal = (s.count("coal") + s.count("charcoal")).min(loads);
+        let fuel = 6 * (loads - coal) + (2 * (iron % 8)).div_ceil(3) + (2 * meals).div_ceil(3);
+        self.count("planks") + 4 * self.count("log") < boards + fuel
+    }
+
     // The first mine can be dozens of levels below its supply trees.
     // Check a small surface ring outside arm's reach before committing.
     // Aim at an exact trunk base, prove both dry walks and forbid route edits.
@@ -1033,14 +1057,25 @@ impl<'a> Survey<'a> {
         // to two levels. No buried targets or guesses below a canopy.
         // Before descending without fuel, check one chunk for a visible
         // trunk. Keep the same three path probes and require a return.
-        let radius = if !before_stone && (self.first_hunt_shortage() || self.unfunded_mine()) {
+        let starter = before_stone && self.starter_bill_short();
+        let radius = if starter || !before_stone && (self.first_hunt_shortage() || self.unfunded_mine()) {
             16
         } else { 9 };
         for x in -radius..=radius {
             for z in -radius..=radius {
                 if !(4..=radius * radius).contains(&(x*x + z*z)) { continue; }
-                let at = f.offset(x,0,z);
-                let Some(block) = w.block(at) else { continue };
+                let mut at = f.offset(x,0,z);
+                let Some(mut block) = w.block(at) else { continue };
+                // A root one tread uphill is missed by the level slice.
+                // Probe only above plausible natural soil, at most one
+                // extra cell per column. The visibility and two dry route
+                // proofs below remain mandatory.
+                if starter && matches!(block.id.as_str(), "grass_block" | "podzol" | "dirt"
+                    | "coarse_dirt" | "rooted_dirt" | "mycelium") {
+                    at = at.up();
+                    let Some(root) = w.block(at) else { continue };
+                    block = root;
+                }
                 if !block.id.ends_with("_log") || !LOGS.contains(&block.id.as_str()) { continue; }
                 let mut p = at;
                 for _ in 0..2 {
@@ -4040,8 +4075,8 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         let first_kitchen = survey.fast_credits && survey.pinned && survey.tier == 2
             && survey.survey_lakes && survey.pickup_safe() && s.food == 20 && s.health >= 20.
             && s.count("furnace") == 0 && s.count("shield") == 0 && s.count("crafting_table") > 0
-            && s.count("stone_axe") > 0 && s.count("porkchop") + s.count("beef") >= 2
-            && survey.count("planks") + 4 * survey.count("log") < survey.shield_board_budget()
+            && s.count("stone_axe") > 0 && s.count("porkchop") + s.count("beef") > 0
+            && survey.starter_bill_short()
             && next.get("lookFor").and_then(Json::as_array).is_some_and(|ids|
                 ids.iter().any(|id| id.as_str() == Some("stone")));
         let extra = survey.gather(LOGS,"log");
@@ -7174,6 +7209,55 @@ mod tests {
                 _ => unreachable!(),
             }
             let p = go(&t,&world,flags);
+            assert_ne!(next(&p).b("optionalTimber"),Some(true),"{reason}: {p}");
+        }
+    }
+
+    #[test]
+    fn single_pork_kitchen_reserves_shield_wood_across_both_cold_iron_loads() {
+        let mut s = snapshot(&[("stone_pickaxe",1),("crafting_table",1),("stone_axe",1),
+            ("oak_log",3),("oak_planks",1),("stick",2),("porkchop",1),("wooden_pickaxe",1)]);
+        s.integrated = true;
+        s.block_reach = 4.5;
+        s.recipes = vec![recipe("oak_planks",4,&["oak_log"],1,1),
+            recipe("furnace",1,&["cobblestone";8],3,3)].into();
+        let a = mining("dragon").with("freshWorld",true).with("fastStart",true)
+            .with("surveyLakes",true).with("creditsRun",true);
+        let mut w = GridWorld::flat();
+        for x in -6..=6 {
+            for z in -6..=6 {
+                for y in 58..64 { w.set(BlockPos::new(x,y,z),"dirt"); }
+            }
+        }
+        let root = s.feet().offset(12,1,0);
+        for x in 9..=13 { w.set(s.feet().offset(x,0,0),"grass_block"); }
+        w.set(root,"oak_log");
+        w.set(root.up(),"oak_log");
+        for logs in [3,4,5] {
+            s.inventory[3] = Some(Item::new("oak_log",logs));
+            let p = go(&s,&w,a.clone());
+            let step = next(&p);
+            assert_eq!(step.b("optionalTimber")==Some(true),logs < 5,"{p}");
+            if logs < 5 {
+                assert_eq!(step.b("noTerrainEdits"),Some(true));
+                assert_eq!(step.get("observedAt"),Some(&Json::from(root.arr())));
+            }
+        }
+        s.inventory[3] = Some(Item::new("oak_log",3));
+        for reason in ["dropped", "coal", "gap", "occluded", "not_full", "not_solo", "stone"] {
+            let mut t=s.clone();
+            let mut world=w.clone();
+            match reason {
+                "dropped" => t.inventory[6] = None,
+                "coal" => t.inventory[8] = Some(Item::new("coal",1)),
+                "gap" => for z in -16..=16 { world.set(t.feet().offset(6,-1,z),"water"); },
+                "occluded" => for h in 1..4 { world.set(t.feet().offset(6,h,0),"stone"); },
+                "not_full" => t.food = 17,
+                "not_solo" => t.integrated = false,
+                "stone" => world.set(t.feet().offset(1,0,0),"stone"),
+                _ => unreachable!(),
+            }
+            let p=go(&t,&world,a.clone());
             assert_ne!(next(&p).b("optionalTimber"),Some(true),"{reason}: {p}");
         }
     }
