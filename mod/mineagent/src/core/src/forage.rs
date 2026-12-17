@@ -11,6 +11,7 @@ use crate::{
 };
 
 mod banks;
+mod critical;
 mod desert;
 mod fields;
 mod frontier;
@@ -55,6 +56,7 @@ struct Source {
     at: Vec3,
     animal: Option<String>,
     emergency_start: Option<(i32, f32, Vec3)>,
+    critical: critical::Progress,
     food_drop: &'static str,
     chicken_before: Option<u32>,
     pickup_since: Option<u64>,
@@ -493,7 +495,10 @@ fn emergency_prey<'a>(s: &'a Snapshot, w: &dyn BlockView, target: Option<i32>)
         || s.inventory.iter().flatten().any(|i| i.count > 0 && i.short() != "chicken"
             && inventory::food_value(&i.id).is_some())
     { return None; }
-    if s.health <= 4. || s.food > 14 {
+    if s.health <= 4. {
+        return critical::candidate(s,w,target).or_else(|| rabbit::candidate(s,w,target));
+    }
+    if s.food > 14 {
         return rabbit::candidate(s,w,target);
     }
     hunt_candidates(s, w, 0.0..=7., false).into_iter()
@@ -518,24 +523,31 @@ impl Forage {
         // approaches can then exhaust the normal budget before the next
         // swing. Reserve one approach and one stationary follow-up for
         // the same continuously observed animal after a real HP decrease.
+        let recovery = critical::eligible(s);
         let follow = self.source.as_ref().and_then(|src| {
             let (id, hp, origin) = src.emergency_start?;
             let e = s.entity(id)?;
-            (s.dimension == src.dimension && s.tick.checked_sub(src.tick)? <= 100
+            (s.dimension == src.dimension && s.tick.checked_sub(src.tick)? <= if recovery && src.food_drop!="rabbit" { critical::LIMIT } else { 100 }
                 && Some(&e.uuid) == src.animal.as_ref() && e.alive
                 && e.health.is_some_and(|now| now > 0. && now < hp)
                 && e.pos.distance(origin) <= 7. && s.pos.distance(origin) <= 7.
                 && prey(s, e, false)?.0 == src.food_drop).then_some(id)
         });
-        if orders >= 5 || orders >= 3 && follow.is_none() { return None; }
+        if orders >= 3 && follow.is_none() { return None; }
         let (animal, drop) = emergency_prey(s, w, follow)?;
+        let continued = recovery && follow.is_some() && drop!="rabbit";
+        if continued {
+            if !self.source.as_ref()?.critical.can_continue(animal, animal.pos.distance(s.pos)>2.8) {
+                return None;
+            }
+        } else if orders >= 5 {return None;}
         if animal.pos.distance(s.pos) <= 2.8 {
             return Some((drop, ("combat.start_entity".into(), Json::obj()
                 .with("uuid", animal.uuid.as_str()).with("continuous", false).with("allowAerial", false)
                 .with("requestId", format!("{EMERGENCY_MEAL}{}", s.millis))
                 .with("seconds", 2).with("mode", "legit").with("style", "sword"))));
         }
-        if orders >= 4 { return None; }
+        if orders >= 4 && !continued { return None; }
         if drop=="rabbit" { return rabbit::leg(s,w,animal).map(|action|(drop,action)); }
         let goal = crate::path::Goal::Block(animal.pos.block());
         let path = crate::path::plan(&dry_context(w), s.feet(), &goal, 96);
@@ -1203,6 +1215,7 @@ impl Forage {
             at,
             animal,
             emergency_start: None,
+            critical: Default::default(),
             food_drop,
             // A packed kitchen normally cooks immediately. Only the
             // explicitly funded second bird owns a pending pickup.
@@ -1368,6 +1381,9 @@ impl Forage {
                 if rabbit::pickup(s,w,item) { return Some(item.pos.block()); }
                 continue;
             }
+            if s.health <= 4. && source.animal.is_some()
+                && (!critical::eligible(s) || !critical::safe_shelf(s,w,item.pos.block().bottom_center()))
+            { continue; }
             if let Some(target) = Self::drop_stance(s,w,item,source.animal.is_some()) {
                 return Some(target);
             }
@@ -1559,13 +1575,25 @@ impl Forage {
                 let animal = s.entities.iter().find(|e| e.uuid == uuid)?;
                 let same = self.source.as_ref().is_some_and(|src| src.animal.as_deref() == Some(uuid)
                     && src.emergency_start.is_some_and(|(id, _, _)| id == animal.id)
-                    && s.tick.saturating_sub(src.tick) <= 100);
+                    && s.tick.saturating_sub(src.tick) <= if critical::eligible(s) && drop!="rabbit" { critical::LIMIT } else { 100 });
                 if !same {
                     self.remember(s, animal.pos, Some(animal.uuid.clone()), drop);
                     if let Some(src) = self.source.as_mut() {
                         src.emergency_start = animal.health.map(|hp| (animal.id, hp, s.pos));
                     }
                 }
+                if critical::eligible(s) && drop!="rabbit" && let Some(src)=self.source.as_mut() {
+                    src.critical.note(animal,false);
+                    if let Some((_,previous,_))=src.emergency_start.as_mut() {
+                        *previous=animal.health?;
+                    }
+                }
+            } else if critical::eligible(s) && drop!="rabbit"
+                && let Some(src)=self.source.as_mut()
+                && let Some((id,hp,_))=src.emergency_start && let Some(animal)=s.entity(id)
+                && animal.health.is_some_and(|now|now<hp)
+            {
+                src.critical.note(animal,true);
             }
             if self.emergency_orders.len() == 5 { self.emergency_orders.pop_front(); }
             self.emergency_orders.push_back(s.tick);
