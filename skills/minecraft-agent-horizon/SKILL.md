@@ -46,6 +46,8 @@ Same contract as the Java skill.
   - `player_eat` (immediate, not a job)
 - Other: `chat_send({message, replyTo?})`, `player_look`, `player_respawn`, `world_inspect_movement`, `combat_guard({player})`, `combat_self_defense({enabled})`.
 - Diagnose: `agent_survival_status`, `baritone_get_status`, `agent_trace_tail({limit})`.
+- Incidents: on death and campaign/mission failure the mod saves the last 5 minutes (player track, inputs, nearby entities and blocks, events, run seed and build) to `<game dir>/mineagent/incidents/<time>-<reason>/`. Read its `README.md` first, then `incident.json` and `zcat timeline.jsonl.gz`. `mineagent_recorder_status` lists recent ones; `mineagent_incident_save({reason, note})` saves one now.
+- Game speed: `mineagent_game_speed({multiplier:2})` (or `{rate}`, `{action:"reset"|"freeze"|"unfreeze"|"query"}`) fast-forwards server and client together; the bot behaves as at 1x. Single player, or operator rights on a server.
 - Use `agent_call` with a dotted tool name and nested arguments. Select the instance at the outer level.
 - Use `agent_progression` to inspect resources and `agent_mission` for a single route or resource goal. For conditional stages use `agent_campaign_start` and check `agent_campaign_status`. Use `agent_campaign_cancel` to stop a campaign. A credits request requires actual win evidence. See `~/horizon-mineagent-live/docs/STATUS.md` for a conditional campaign example and the isolated credits test. Report any missing capability or unfinished stage.
 - Crafting, furnace and station jobs expose receipts. Check inventory and station ownership before cleanup. Use `baritone_elytra` with a rocket reserve, `baritone_farm` for crops and `baritone_build` for explicit cells. Boat transit remains unverified.

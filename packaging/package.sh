@@ -52,6 +52,9 @@ mkdir -p "$STAGE/source" "$STAGE/bin"
 git -C "$SOURCE" archive "$COMMIT" mod mcp skills docs README.md | tar -x -C "$STAGE/source"
 rm -rf "$STAGE/source/docs/results"
 mv "$STAGE/source/README.md" "$STAGE/source/PORT-README.md"
+# Stamp the commit into the mod, so every incident it saves names the exact source.
+printf '// Written by packaging/package.sh with the commit a package was built from; "dev" in a checkout.\npub const BUILD_COMMIT: &str = "%s";\n' "$COMMIT" \
+  > "$STAGE/source/mod/mineagent/src/core/src/build_commit.rs"
 
 # 2. Optional test run on exactly these sources.
 CARGO=$(ls -d "$HOME"/.local/share/horizon-launcher/rust/*/bin/cargo 2>/dev/null | tail -1 || command -v cargo)

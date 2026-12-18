@@ -11,6 +11,8 @@ mineagent play --world MyWorld         # open (or create) a named single-player 
 mineagent play --world Test --creative # a new creative world
 mineagent play --server play.example.net:25565   # join a server (see 05-server-and-spectate.md)
 mineagent play -i mineagent-bot-2 --new-world     # another bot
+mineagent play --new-world --seed 12345 # a known seed (new worlds are random otherwise)
+mineagent play --new-world --speed 2x  # fast-forwarded (see 09-speed-and-incidents.md)
 
 mineagent instances                    # which bots exist and which are running
 mineagent quit                         # stop its work and close the game
@@ -50,6 +52,12 @@ mineagent play -i mineagent-bot-1 --new-world
 mineagent play -i mineagent-bot-2 --new-world
 mineagent goal iron -i mineagent-bot-1
 mineagent goal wood-and-tools -i mineagent-bot-2   # or a scenario
+```
+
+Or start several in one go, each in its own new world with its own random seed:
+
+```sh
+mineagent play --count 3 --offscreen   # --offscreen: no window; hidden or covered windows stop ticking
 ```
 
 With more than one game running, every command needs `-i`. Expect about 3–4 GB of RAM per running game.

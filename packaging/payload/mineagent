@@ -23,7 +23,7 @@ from pathlib import Path
 
 HOME = Path.home()
 STATE = HOME / ".local/state/mineagent-horizon"
-CONFIG = STATE / "config.json"
+CONFIG = Path(os.environ["MINEAGENT_CONFIG"]) if os.environ.get("MINEAGENT_CONFIG") else STATE / "config.json"
 RUN = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "horizon-mineagent"
 SHARE = HOME / ".local/share/mineagent-horizon"
 PACKAGE = Path(__file__).resolve().parent if (Path(__file__).resolve().parent / "scenarios").is_dir() else SHARE / "package"
@@ -102,11 +102,14 @@ def call(instance, tool, arguments=None, timeout=20):
             die(f"cannot reach {instance}: {e}")
         s.sendall(req.encode())
         buf = b""
-        while not buf.endswith(b"\n"):
-            chunk = s.recv(65536)
-            if not chunk:
-                break
-            buf += chunk
+        try:
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        except OSError:
+            die(f"{instance} did not answer within {timeout}s (still loading, or very busy)")
     reply = json.loads(buf or b"{}")
     return reply.get("result", reply)
 
@@ -200,55 +203,153 @@ def native_version(cfg, instance):
 
 # ------------------------------------------------------------------ commands
 
-def cmd_play(a):
-    cfg = config()
-    inst = a.instance or cfg["instances"][0]
-    if inst not in cfg["instances"]:
-        die(f"{inst} is not a MineAgent instance ({', '.join(cfg['instances'])}); add more with install.sh --bots N")
+def parse_seed(text):
+    """A world seed: an integer, `random`, or text (hashed like Java's String.hashCode, as the game does)."""
+    if text is None or text == "random":
+        import random
+        return random.getrandbits(64) - (1 << 63)
+    try:
+        return int(text)
+    except ValueError:
+        h = 0
+        units = text.encode("utf-16-le")
+        for i in range(0, len(units), 2):
+            h = (h * 31 + int.from_bytes(units[i:i + 2], "little")) & 0xFFFFFFFF
+        return h - (1 << 32) if h >= 1 << 31 else h
+
+
+def parse_rate(text):
+    """Ticks per second from `40`, `2x` or `x2` (multipliers of the normal 20)."""
+    t = str(text).strip().lower()
+    try:
+        if t.endswith("x"):
+            return float(t[:-1]) * 20
+        if t.startswith("x"):
+            return float(t[1:]) * 20
+        return float(t)
+    except ValueError:
+        die(f"speed {text!r}: give ticks per second (40) or a multiplier (2x)")
+
+
+def package_info():
+    info = {}
+    try:
+        for line in (PACKAGE / "VERSION.env").read_text().splitlines():
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                info[k] = v
+    except OSError:
+        pass
+    return info
+
+
+def launch(a, inst, world, seed, cfg):
+    """Start one game and write its run manifest (what an incident needs to reproduce the run)."""
     if (RUN / f"{inst}.sock").exists() and any(i["instance"] == inst for i in running()):
         die(f"{inst} is already running")
-    RUN.mkdir(parents=True, exist_ok=True)
-    os.chmod(RUN, 0o700)
-    world = a.world
-    if a.new_world:
-        world = time.strftime("MineAgent-%Y%m%d-%H%M%S")
+    home = game_dir(inst)
     cmd = [LAUNCHER, "play", "--instance", inst, "--version", native_version(cfg, inst),
            "--arg", "--control-socket", "--arg", str(RUN / f"{inst}.control.sock")]
+    new_world = bool(world) and not (home / "saves" / world / "level.dat").exists()
     if world:
         cmd += ["--world", world]
+        if new_world:
+            # Without --seed the game makes every new world with seed 0.
+            cmd += ["--arg", "--seed", "--arg", str(seed)]
     if a.creative:
         cmd += ["--creative"]
     if a.server:
         cmd += ["--server", a.server]
     if a.account:
         cmd += ["--account", a.account]
+    if getattr(a, "offscreen", False):
+        # No visible window: a hidden or occluded window gets no frames and its game stalls.
+        cmd += ["--arg", "--offscreen"]
+    pkg = package_info()
+    manifest = {
+        "instance": inst, "world": world, "newWorld": new_world,
+        # A string: 64-bit seeds lose digits as JSON numbers in most readers.
+        "seed": str(seed) if new_world else None,
+        "seedNote": None if new_world else ("existing world: its seed is in level.dat" if world else "no single-player world"),
+        "creative": bool(a.creative), "server": a.server, "account": a.account,
+        "offscreen": bool(getattr(a, "offscreen", False)),
+        "tickRate": parse_rate(a.speed) if a.speed else 20.0,
+        "nativeVersion": native_version(cfg, inst), "horizonVersion": cfg.get("horizonVersion"),
+        "portCommit": pkg.get("PORT_COMMIT") or cfg.get("portCommit"), "packageName": pkg.get("PACKAGE_NAME"),
+        "launchedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "command": cmd,
+    }
+    (home / "mineagent-run.json").write_text(json.dumps(manifest, indent=2) + "\n")
     logs = STATE / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     log = logs / f"{inst}.log"
     with open(log, "w") as out:
         p = subprocess.Popen(detached(cmd, inst), stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
-    print(f"Starting {inst}" + (f" in world {world}" if world else "") + (f" on server {a.server}" if a.server else "") + f"  (log: {log})")
+    where = (f" in world {world}" + (f" (new, seed {seed})" if new_world else " (existing)") if world else "") + (f" on server {a.server}" if a.server else "")
+    print(f"Starting {inst}{where}" + (f" at {manifest['tickRate']:g} ticks/s" if a.speed else "") + f"  (log: {log})")
+    return p, log, bool(world or a.server)
+
+
+def wait_up(started, timeout):
+    """Wait until every started game answers (and is in its world when one was asked for)."""
+    deadline = time.time() + timeout
+    pending = dict(started)
+    said = set()
+    while pending and time.time() < deadline:
+        time.sleep(2)
+        for inst, (p, log, want_world) in list(pending.items()):
+            if p.poll() not in (None, 0):
+                die(f"{inst}: the launcher exited with {p.returncode}; see {log}")
+            if not any(i["instance"] == inst for i in running()):
+                continue
+            st = quiet_call(inst, "mineagent.bridge_status", timeout=10)
+            if st is None:  # busy loading or generating the world: ask again
+                continue
+            if not want_world or st.get("inWorld"):
+                print(f"{inst} is up" + (" and in the world" if st.get("inWorld") else " (title screen)") + ".")
+                del pending[inst]
+            elif inst not in said:
+                print(f"{inst}: waiting for the world to load...")
+                said.add(inst)
+    if pending:
+        die(f"{', '.join(pending)} did not come up within {timeout}s; see " + ", ".join(str(v[1]) for v in pending.values()))
+    print("Tip: click inside a game window once before using its keys (F8 overlay, ] faster, [ slower, \\ normal speed, F9 save the last 5 minutes).")
+
+
+def cmd_play(a):
+    cfg = config()
+    count = max(1, getattr(a, "count", 1) or 1)
+    if a.instance:
+        insts = [a.instance]
+        if count > 1:
+            die("--count starts several bots; leave out -i (it picks free instances)")
+    elif count > 1:
+        live = {i["instance"] for i in running()}
+        insts = [i for i in cfg["instances"] if i not in live][:count]
+        if len(insts) < count:
+            die(f"only {len(insts)} bot instance(s) are free; make more with install.sh --bots N")
+    else:
+        insts = [cfg["instances"][0]]
+    for inst in insts:
+        if inst not in cfg["instances"]:
+            die(f"{inst} is not a MineAgent instance ({', '.join(cfg['instances'])}); add more with install.sh --bots N")
+    if a.server and count > 1 and not a.account:
+        print("Note: several bots on one online server need one account each (--account); without it they share yours.")
+    RUN.mkdir(parents=True, exist_ok=True)
+    os.chmod(RUN, 0o700)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    fixed_seed = None if a.seed in (None, "random") else parse_seed(a.seed)
+    started = {}
+    for k, inst in enumerate(insts):
+        world = a.world
+        if a.new_world or (not a.world and not a.server and (a.seed or len(insts) > 1)):
+            world = f"MineAgent-{stamp}" + (f"-{k + 1}" if len(insts) > 1 else "")
+        seed = fixed_seed if fixed_seed is not None else parse_seed("random")
+        started[inst] = launch(a, inst, world, seed, cfg)
+        if len(insts) > 1:
+            time.sleep(1.5)  # stagger window creation and world generation a little
     if a.no_wait:
         return
-    deadline = time.time() + a.timeout
-    in_world_wanted = bool(world or a.server)
-    last = ""
-    while time.time() < deadline:
-        time.sleep(2)
-        if p.poll() not in (None, 0):
-            die(f"the launcher exited with {p.returncode}; see {log}")
-        if not any(i["instance"] == inst for i in running()):
-            continue
-        st = call(inst, "mineagent.bridge_status", timeout=10)
-        if not in_world_wanted or st.get("inWorld"):
-            print(f"{inst} is up" + (" and in the world" if st.get("inWorld") else " (title screen)") + ".")
-            print("Tip: click inside the game window once before using its keys (F8 toggles the debug overlay).")
-            return
-        msg = "waiting for the world to load..."
-        if msg != last:
-            print(msg)
-            last = msg
-    die(f"{inst} did not come up within {a.timeout}s; see {log}")
+    wait_up(started, a.timeout)
 
 
 def cmd_quit(a):
@@ -686,6 +787,95 @@ def game_dir(inst):
     die(f"no launcher instance {inst}")
 
 
+def speed_targets(a):
+    if a.all:
+        live = [i["instance"] for i in running()]
+        if not live:
+            die("no MineAgent game is running")
+        return live
+    return [pick(a)]
+
+
+def cmd_speed(a):
+    """Game speed for the server and its client together (/tick rate), with the bot's timers
+    following it, so a 2x run plays like a 1x run in half the time."""
+    words = a.value or ["query"]
+    head = words[0].lower()
+    if head in ("up", "down", "reset", "normal", "freeze", "unfreeze", "pause", "resume", "query", "status"):
+        action = {"normal": "reset", "pause": "freeze", "resume": "unfreeze", "status": "query"}.get(head, head)
+        args = {"action": action}
+    elif head in ("step", "sprint"):
+        args = {"action": head}
+        if len(words) > 1:
+            args["ticks"] = int(words[1])
+    else:
+        args = {"rate": parse_rate(head)}
+    for inst in speed_targets(a):
+        r = call(inst, "mineagent.game_speed", args)
+        if isinstance(r, dict) and r.get("error") in ("unknown_tool", "invalid_tool") or (isinstance(r.get("error"), dict) and r["error"].get("code") == "unknown_tool"):
+            # An older mod build: set the rate directly (its timers will not follow).
+            if "rate" in args:
+                r = ctl(inst, f"command 'tick rate {args['rate']:g}'")
+        if a.json:
+            show({inst: r})
+            continue
+        if r.get("error"):
+            print(f"{inst}: {r.get('message') or r.get('error')}")
+            continue
+        sent = ", ".join(r.get("sent") or []) or "nothing sent"
+        note = "" if r.get("integrated", True) or not r.get("sent") else "  (on a server this needs operator rights)"
+        print(f"{inst}: {r.get('rate', 0):g} ticks/s ({r.get('multiplier', 0):g}x){' frozen' if r.get('frozen') else ''}  [{sent}]{note}")
+
+
+def incident_dirs(inst):
+    root = game_dir(inst) / "mineagent" / "incidents"
+    return sorted((p for p in root.glob("*") if p.is_dir()), reverse=True) if root.is_dir() else []
+
+
+def cmd_incident(a):
+    """Flight-recorder incidents: the last 5 minutes before a death or failure."""
+    cfg = config()
+    if a.action == "save":
+        inst = pick(a)
+        args = {"reason": a.reason or "manual"}
+        if a.note:
+            args["note"] = a.note
+        r = call(inst, "mineagent.incident_save", args)
+        if r.get("saved"):
+            print(f"Saving {r['saved']}  ({r.get('recordedTicks', 0)} recorded ticks; written in the background)")
+        else:
+            show(r)
+        return
+    if a.action == "show":
+        target = a.target
+        path = Path(target) if target and Path(target).is_dir() else None
+        if path is None:
+            inst = a.instance or (pick(a, need_running=False) if not target else None) or cfg["instances"][0]
+            dirs = incident_dirs(inst)
+            if not dirs:
+                die(f"{inst} has no incidents yet")
+            path = dirs[0] if target in (None, "latest") else next((d for d in dirs if d.name.startswith(target) or target in d.name), None)
+            if path is None:
+                die(f"no incident matching {target!r} for {inst}")
+        readme = path / "README.md"
+        print(f"{path}\n")
+        print(readme.read_text() if readme.exists() else "(README.md not written yet: the incident may still be saving)")
+        return
+    insts = cfg["instances"] if a.all or not a.instance else [a.instance]
+    any_found = False
+    for inst in insts:
+        dirs = incident_dirs(inst)[: a.limit]
+        if not dirs:
+            continue
+        any_found = True
+        print(f"{inst}:")
+        for d in dirs:
+            size = sum(f.stat().st_size for f in d.iterdir() if f.is_file())
+            print(f"  {d.name:44} {size / 1024:7.0f} KB  {d}")
+    if not any_found:
+        print("No incidents yet. They are saved on death and on campaign/mission failure, or with F9 / `mineagent incident save`.")
+
+
 def cmd_trust(a):
     cfg = config()
     targets = [a.instance] if a.instance else cfg["instances"]
@@ -732,7 +922,7 @@ def cmd_scenario(a):
         if any(i["instance"] == inst for i in running()):
             die(f"{inst} is running; quit it first (`mineagent quit -i {inst}`) or pass --here to use the current world")
         play = argparse.Namespace(instance=inst, world=None, new_world=True, creative=False, server=None,
-                                  account=a.account, no_wait=False, timeout=240)
+                                  account=a.account, no_wait=False, timeout=240, seed=a.seed, count=1, speed=a.speed)
         cmd_play(play)
         time.sleep(3)
     else:
@@ -827,6 +1017,12 @@ def main():
     p = sub("play", cmd_play, "Start a bot's game (title screen, a world, or a server)")
     p.add_argument("--world", help="open or create this single-player world")
     p.add_argument("--new-world", action="store_true", help="create a fresh, uniquely named world")
+    p.add_argument("--seed", help="seed for a new world: a number, text, or `random` (the default for new worlds; "
+                   "with --count, each bot gets its own random seed unless one is given). Implies --new-world without --world")
+    p.add_argument("--count", type=int, default=1, help="start this many bots at once, each in its own new world (free instances)")
+    p.add_argument("--speed", help="game speed once in the world: ticks per second (40) or a multiplier (2x)")
+    p.add_argument("--offscreen", action="store_true", help="no visible window (screenshots still work). Use for several bots "
+                   "at once: a game whose window is hidden or covered stops ticking")
     p.add_argument("--creative", action="store_true", help="creative mode for a new world")
     p.add_argument("--server", help="join this server (host:port)")
     p.add_argument("--account", help="play as this signed-in account (one per simultaneous bot on a server)")
@@ -858,6 +1054,17 @@ def main():
     p.add_argument("--timeout", type=int, default=20)
 
     sub("stop", cmd_stop, "Stop everything the bot is doing (navigation, combat, campaigns, jobs)")
+    p = sub("speed", cmd_speed, "Game speed (server and client together; the bot's timers follow): 2x, 40, up, down, reset, freeze, unfreeze, step N, sprint N, query")
+    p.add_argument("value", nargs="*")
+    p.add_argument("--all", action="store_true", help="every running bot")
+    p.add_argument("--json", action="store_true")
+    p = sub("incident", cmd_incident, "Flight-recorder incidents (last 5 minutes before a death or failure): list, show [latest|NAME|PATH], save")
+    p.add_argument("action", nargs="?", default="list", choices=["list", "show", "save"])
+    p.add_argument("target", nargs="?", help="show: latest (default), part of a folder name, or a path")
+    p.add_argument("--all", action="store_true", help="list: every bot instance")
+    p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--reason", help="save: a short reason for the folder name")
+    p.add_argument("--note", help="save: a note stored with the incident")
     p = sub("overlay", cmd_overlay, "Show/hide the in-game debug overlay (also F8 in game)")
     p.add_argument("state", nargs="?", default="toggle", choices=["on", "off", "toggle"])
     p = sub("cmd", cmd_cmd, "Run a game command as the bot, e.g. mineagent cmd time set day")
@@ -885,6 +1092,8 @@ def main():
     p.add_argument("--list", action="store_true")
     p.add_argument("--here", action="store_true", help="use the bot's current world instead of a fresh one")
     p.add_argument("--no-goal", action="store_true", help="only set up; don't start the goal")
+    p.add_argument("--seed", help="seed for the scenario's new world (default: random)")
+    p.add_argument("--speed", help="game speed once in the world (40 or 2x)")
     p.add_argument("--account")
 
     p = sub("viewer", cmd_viewer, "Start a plain Horizon client for you to spectate the bot", inst=False)

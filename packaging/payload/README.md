@@ -16,6 +16,8 @@ mineagent watch                            # follow its decisions in the termina
 
 In the game window, **click once inside it, then press F8** to toggle the debug overlay. You can also type `/mineagent-overlay` in chat or run `mineagent overlay on`.
 
+To test faster, press `]` in game (or run `mineagent speed 2x`): the whole game fast-forwards and the bot behaves as it does at 1x. `mineagent play --count 3 --offscreen` starts three bots in three new worlds, each with its own random seed. When a bot dies or a campaign fails, the last 5 minutes are saved for diagnosis; `mineagent incident show` opens the newest. See [docs/09-speed-and-incidents.md](docs/09-speed-and-incidents.md).
+
 To keep a full record of every run (events, decisions, state snapshots, screenshots, game logs) for later analysis, run `mineagent record --background`. See [docs/07-ai-agents.md](docs/07-ai-agents.md).
 
 ## What you need
@@ -38,6 +40,7 @@ To keep a full record of every run (events, decisions, state snapshots, screensh
 | [docs/06-debug-overlay.md](docs/06-debug-overlay.md) | The in-game overlay and what each line means |
 | [docs/07-ai-agents.md](docs/07-ai-agents.md) | Drive the bot from Claude or another MCP-capable agent |
 | [docs/08-troubleshooting.md](docs/08-troubleshooting.md) | When something goes wrong |
+| [docs/09-speed-and-incidents.md](docs/09-speed-and-incidents.md) | Fast-forward (`]` `[` `\` keys, `mineagent speed 2x`), several runs with random seeds, and the 5-minute incident recordings |
 
 `source/` holds the full source of this build: the mod (`source/mod/mineagent`), the MCP server (`source/mcp`) and the agent skill. The port's own notes are in `source/PORT-README.md` and `source/docs/`. `VERSION.env` and `CHANGES.txt` identify the exact commit.
 

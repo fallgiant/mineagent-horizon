@@ -12,6 +12,7 @@
 //! registry file `<instance>.json` beside it. The `mineagent-horizon` MCP server finds instances
 //! through those files.
 
+mod incident;
 mod tick_cache;
 use tick_cache::TickCache;
 use mineagent_core::blocks::{classify, BlockInfo, BlockView};
@@ -191,6 +192,9 @@ struct Request {
 struct Mod {
     state: Mutex<Option<State>>,
     overlay: Mutex<Overlay>,
+    speed: Mutex<incident::Speed>,
+    /// The incident key was pressed; saved on the next tick.
+    save_key: std::sync::atomic::AtomicBool,
 }
 
 /// The in-game debug overlay: toggled with the `debug_overlay` key mapping (F8 by default,
@@ -207,6 +211,11 @@ struct Overlay {
 
 const MOD_ID: &str = "mineagent";
 const OVERLAY_KEY: &str = "debug_overlay";
+const SPEED_UP_KEY: &str = "speed_up";
+const SPEED_DOWN_KEY: &str = "speed_down";
+const SPEED_RESET_KEY: &str = "speed_reset";
+const INCIDENT_KEY: &str = "save_incident";
+const MOD_KEYS: [&str; 5] = [OVERLAY_KEY, SPEED_UP_KEY, SPEED_DOWN_KEY, SPEED_RESET_KEY, INCIDENT_KEY];
 
 // Exactly one sequence number per completed adapter pass, including
 // repeated game tick numbers. Serialize context only on record changes
@@ -260,9 +269,8 @@ impl TickTiming {
 struct State {
     brain: Brain,
     requests: Receiver<Request>,
-    started: Instant,
-    /// Wall-clock milliseconds at `started`: snapshot time is monotonic but dated, so event
-    /// and trace timestamps are real times rather than 1970.
+    /// Wall-clock milliseconds when the mod started: snapshot time is monotonic but dated, so
+    /// event and trace timestamps are real times rather than 1970.
     wall0: u64,
     chat_in: Vec<ChatLine>,
     /// A block_update / section_blocks_update packet arrived since the last tick.
@@ -294,6 +302,15 @@ struct State {
     fall_start_y: Option<f64>,
     was_active: bool,
     last: Option<Snapshot>,
+    /// Flight recorder: the last 5 minutes, saved as an incident on death or failure.
+    recorder: mineagent_core::blackbox::Recorder,
+    /// Chat commands (speed changes) and an action-bar line waiting for a mutable host.
+    pending_cmds: Vec<String>,
+    pending_bar: Option<String>,
+    /// The bot's clock: real time scaled by the confirmed game speed (see `incident::Speed`).
+    clock_ms: f64,
+    clock_last: Instant,
+    clock_game_time: bool,
 }
 
 fn runtime_dir() -> PathBuf {
@@ -408,7 +425,6 @@ impl State {
         Some(State {
             brain,
             requests: rx,
-            started: Instant::now(),
             wall0: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
             chat_in: Vec::new(),
             pkt_update: false,
@@ -433,6 +449,12 @@ impl State {
             fall_start_y: None,
             was_active: false,
             last: None,
+            recorder: Default::default(),
+            pending_cmds: Vec::new(),
+            pending_bar: None,
+            clock_ms: 0.0,
+            clock_last: Instant::now(),
+            clock_game_time: false,
         })
     }
 }
@@ -455,6 +477,20 @@ fn host_key_name(host: &dyn ClientHost) -> String {
     host.mod_key(MOD_ID, OVERLAY_KEY).map(|(k, _)| k).unwrap_or_else(|| "unbound".into())
 }
 
+/// Game commands for MineAgent itself (game speed): through this game's Horizon control socket
+/// when it has one (console rights: works in single player without cheats), else as chat.
+fn run_commands(host: &mut dyn ClientHost, cmds: Vec<String>) {
+    let socket = runtime_dir().join(format!("{}.control.sock", sanitize(&instance_name())));
+    if cmds.is_empty() || incident::control_commands(&socket, cmds.clone()) {
+        return;
+    }
+    for cmd in cmds {
+        if let Err(e) = host.send_chat(&cmd) {
+            eprintln!("mineagent: {cmd} refused: {e}");
+        }
+    }
+}
+
 fn game_dir() -> PathBuf {
     std::env::var_os("INST_DIR").map(PathBuf::from).or_else(|| std::env::current_dir().ok()).unwrap_or_default()
 }
@@ -463,6 +499,82 @@ fn config_path() -> PathBuf {
 }
 fn goal_path() -> PathBuf {
     game_dir().join("config").join("mineagent-goal.json")
+}
+
+/// Save the flight recorder as an incident folder. Gathers the status and a final keyframe here
+/// (a few milliseconds, once); writing and compressing happen on a background thread.
+#[allow(clippy::too_many_arguments)]
+fn save_incident(brain: &mut Brain, rec: &mut mineagent_core::blackbox::Recorder, timing: Json, speed: Json,
+    s: &Snapshot, world: &HostWorld, reason: &str, detail: Json, note: Option<&str>) -> Json {
+    use mineagent_core::blackbox as bb;
+    let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let gd = game_dir();
+    let run = incident::manifest(&gd);
+    let folder = if s.integrated { incident::world_folder(&gd, &run) } else { None };
+    let mut call = |tool: &str, args: Json| brain.call(tool, &args, s, world);
+    let state = call("game.get_state", Json::obj().with("entities", true));
+    let campaign = call("agent.campaign_status", Json::obj());
+    let status = Json::obj()
+        .with("campaign", campaign.clone())
+        .with("mission", call("agent.mission_status", Json::obj()))
+        .with("goal", call("agent.goal_get", Json::obj()))
+        .with("survival", call("agent.survival_status", Json::obj()))
+        .with("navigation", call("baritone.get_status", Json::obj()))
+        .with("combat", call("combat.get_status", Json::obj()));
+    let trace = call("agent.trace_tail", Json::obj().with("limit", 200));
+    let events: Vec<(String, Json)> = {
+        let all = &brain.events.events;
+        all.iter().skip(all.len().saturating_sub(25)).map(|e| (e.kind.clone(), e.data.clone())).collect()
+    };
+    let mut lines = rec.lines();
+    if s.in_world {
+        lines.push(bb::keyframe(rec.seq, world, s.feet(), 12, 6, 6, true));
+    }
+    let root = incident::incidents_dir(&gd);
+    let base = format!("{}-{}", bb::stamp(wall), bb::slug(reason));
+    let mut dir = root.join(&base);
+    let mut k = 2;
+    while dir.exists() {
+        dir = root.join(format!("{base}-{k}"));
+        k += 1;
+    }
+    let saved_at = mineagent_core::agent::iso(wall);
+    let build = incident::build_info();
+    let recorded = rec.first_seq().map(|f| rec.seq + 1 - f).unwrap_or(0);
+    let summary = Json::obj()
+        .with("format", "mineagent-incident/1")
+        .with("reason", reason)
+        .with("detail", detail)
+        .with("note", note.map(Json::from).unwrap_or(Json::Null))
+        .with("savedAt", saved_at.as_str())
+        .with("instance", brain.instance.as_str())
+        .with("gameDir", gd.to_string_lossy().as_ref())
+        .with("build", build.clone())
+        .with("run", run.clone())
+        .with("world", Json::obj()
+            .with("integrated", s.integrated).with("dimension", s.dimension.as_str())
+            .with("difficulty", s.difficulty as u32).with("dayTime", s.day_time.map(Json::from).unwrap_or(Json::Null))
+            .with("player", s.player_name.as_str()).with("uuid", s.player_uuid.as_str())
+            .with("folder", folder.as_ref().map(|f| Json::from(f.to_string_lossy().as_ref())).unwrap_or(Json::Null)))
+        .with("speed", speed)
+        .with("state", state.clone())
+        .with("status", status)
+        .with("trace", trace)
+        .with("recorder", Json::obj()
+            .with("windowTicks", bb::WINDOW_TICKS).with("recordedTicks", recorded)
+            .with("lines", lines.len()).with("bytesInMemory", rec.bytes())
+            .with("clock", "ms fields are the bot's clock: real milliseconds at normal speed, game time (50 per client tick) while sped up or slowed down"))
+        .with("timing", timing)
+        .with("timelineFormat", bb::FORMAT);
+    let readme = incident::readme(&incident::ReadmeFacts {
+        reason, saved_at: &saved_at, instance: &brain.instance, build: &build, run: &run, state: &state,
+        campaign: &campaign, events, recorded_ticks: recorded, world_folder: folder.as_deref(),
+    });
+    let level_dat = folder.as_ref().map(|f| f.join("level.dat")).filter(|p| p.exists());
+    let path = dir.to_string_lossy().into_owned();
+    incident::write_async(incident::Draft { dir, summary, readme, lines, level_dat });
+    rec.mark_saved();
+    Json::obj().with("saved", path).with("reason", reason).with("recordedTicks", recorded)
 }
 
 /// The client's displayed level, as a `BlockView`.
@@ -665,7 +777,13 @@ fn observed_damage(prev: &Snapshot, now: &Snapshot) -> f32 {
 }
 
 fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
-    let mut s = Snapshot { millis: st.wall0 + st.started.elapsed().as_millis() as u64, max_air: 300, eye_height: 1.62, ..Snapshot::default() };
+    // The bot's clock. At normal speed it is real time, as it always was. At any other speed it
+    // is game time, 50 ms per client tick: with the client paced to the server's rate, every
+    // brain timer then counts the same game ticks it would at 1x, so a 2x run plays the same.
+    let now = Instant::now();
+    st.clock_ms += if st.clock_game_time { 50.0 } else { now.duration_since(st.clock_last).as_secs_f64() * 1000.0 };
+    st.clock_last = now;
+    let mut s = Snapshot { millis: st.wall0 + st.clock_ms as u64, max_air: 300, eye_height: 1.62, ..Snapshot::default() };
     s.tick = st.last.as_ref().map(|l| l.tick + 1).unwrap_or(0);
     s.action_errors = std::mem::take(&mut st.action_errors);
     let current = host.current_screen();
@@ -1206,6 +1324,20 @@ fn run_inventory(st: &mut State, host: &mut dyn ClientHost, view: Option<&MenuVi
 }
 
 impl Mod {
+    /// Change the game speed now (keys, chat command, launch manifest): sends the `/tick`
+    /// commands and shows the new speed in the action bar.
+    fn speed_now(&self, host: &mut dyn ClientHost, args: &Json) {
+        let (cmds, label) = match self.speed.lock() {
+            Ok(mut sp) => match sp.change(args) {
+                Ok((cmds, _)) => (cmds, sp.label()),
+                Err(e) => (Vec::new(), format!("MineAgent: {e}")),
+            },
+            Err(_) => return,
+        };
+        run_commands(host, cmds);
+        let _ = host.show_action_bar(mod_api::Text::literal(label));
+    }
+
     fn with_state<R>(&self, f: impl FnOnce(&mut State) -> R) -> Option<R> {
         let mut guard = self.state.lock().ok()?;
         if guard.is_none() {
@@ -1224,15 +1356,53 @@ impl Hooks for Mod {
                 .category("MineAgent")
                 .context(KeyConflictContext::InGame),
         );
+        for (name, key, label) in [
+            (SPEED_UP_KEY, "key.keyboard.right.bracket", "MineAgent: faster game (tick rate up)"),
+            (SPEED_DOWN_KEY, "key.keyboard.left.bracket", "MineAgent: slower game (tick rate down)"),
+            (SPEED_RESET_KEY, "key.keyboard.backslash", "MineAgent: normal game speed"),
+            (INCIDENT_KEY, "key.keyboard.f9", "MineAgent: save the last 5 minutes (incident)"),
+        ] {
+            r.register_key_mapping(
+                KeyRegistration::new(name, key).label(label).category("MineAgent").context(KeyConflictContext::InGame),
+            );
+        }
     }
 
     fn register_client_commands(&self, _: &mut dyn ClientHost, event: &mut mod_api::RegisterClientCommandsEvent<'_>) {
         event.commands.push(mod_api::Command::new("mineagent-overlay"));
+        event.commands.push(mod_api::Command::new("mineagent-speed"));
+        event.commands.push(mod_api::Command::new("mineagent-incident"));
     }
 
     /// `/mineagent-overlay` toggles the debug overlay from chat, for keyboards where F8 is taken.
-    fn command(&self, _: &mut dyn ClientHost, event: &mut mod_api::CommandEvent<'_>) -> Flow {
-        if event.command.trim() != "mineagent-overlay" {
+    /// `/mineagent-speed up|down|reset|freeze|unfreeze|step [N]|sprint [N]|<rate>|x<multiplier>`
+    /// changes the game speed; `/mineagent-incident [note]` saves the flight recorder now.
+    fn command(&self, host: &mut dyn ClientHost, event: &mut mod_api::CommandEvent<'_>) -> Flow {
+        let line = event.command.trim();
+        let (head, rest) = line.split_once(' ').map(|(h, r)| (h, r.trim())).unwrap_or((line, ""));
+        if head == "mineagent-speed" {
+            let mut words = rest.split_whitespace();
+            let first = words.next().unwrap_or("query");
+            let args = if let Some(m) = first.strip_prefix('x').and_then(|m| m.parse::<f64>().ok()) {
+                Json::obj().with("multiplier", m)
+            } else if let Ok(r) = first.parse::<f64>() {
+                Json::obj().with("rate", r)
+            } else {
+                let mut a = Json::obj().with("action", first);
+                if let Some(n) = words.next().and_then(|n| n.parse::<i64>().ok()) {
+                    a.set("ticks", n);
+                }
+                a
+            };
+            self.speed_now(host, &args);
+            return Flow::Cancel;
+        }
+        if head == "mineagent-incident" {
+            self.save_key.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = host.show_action_bar(mod_api::Text::literal("MineAgent: saving the last 5 minutes..."));
+            return Flow::Cancel;
+        }
+        if line != "mineagent-overlay" {
             return Flow::Continue;
         }
         if let Ok(mut o) = self.overlay.lock() {
@@ -1246,15 +1416,47 @@ impl Hooks for Mod {
         if event.action != mod_api::KeyAction::Press || !host.playing() {
             return;
         }
-        let Some((bound, modifiers)) = host.mod_key(MOD_ID, OVERLAY_KEY) else { return };
-        let want = modifiers.bits;
-        if event.key != bound || event.modifiers & want != want {
+        let hit = |name: &str| {
+            host.mod_key(MOD_ID, name)
+                .is_some_and(|(bound, modifiers)| event.key == bound && event.modifiers & modifiers.bits == modifiers.bits)
+        };
+        let speed = if hit(SPEED_UP_KEY) {
+            Some("up")
+        } else if hit(SPEED_DOWN_KEY) {
+            Some("down")
+        } else if hit(SPEED_RESET_KEY) {
+            Some("reset")
+        } else {
+            None
+        };
+        let save = hit(INCIDENT_KEY);
+        let overlay = hit(OVERLAY_KEY);
+        if let Some(action) = speed {
+            self.speed_now(host, &Json::obj().with("action", action));
+            return;
+        }
+        if save {
+            self.save_key.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = host.show_action_bar(mod_api::Text::literal("MineAgent: saving the last 5 minutes..."));
+            return;
+        }
+        if !overlay {
             return;
         }
         if let Ok(mut o) = self.overlay.lock() {
             o.presses += 1;
             o.enabled = !o.enabled;
             o.strokes.clear(); o.title.clear();
+        }
+    }
+
+    /// Fast-forward: pace the client's ticks to the server's confirmed `/tick rate`, above 20
+    /// too (vanilla keeps a client at 20 a second), so the player and the world speed up together.
+    fn tick_target_millis(&self, _: &dyn ClientHost, event: &mut mod_api::TickTargetMillisEvent) {
+        if let Ok(sp) = self.speed.try_lock()
+            && let Some(ms) = sp.client_tick_millis()
+        {
+            event.millis = ms;
         }
     }
 
@@ -1283,6 +1485,9 @@ impl Hooks for Mod {
     }
 
     fn client_disconnecting(&self, _host: &dyn ClientHost, _event: &mut mod_api::ClientDisconnectingEvent) {
+        if let Ok(mut sp) = self.speed.lock() {
+            *sp = incident::Speed::default();
+        }
         self.with_state(|st| {
             let _ = feed::course("stop");
             st.brain.stop_all("world_left");
@@ -1297,9 +1502,12 @@ impl Hooks for Mod {
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPreEvent) {
         // The toggle itself happens in `input_key`, which hears the window's and the control
         // socket's keys alike; drain the mapping's clicks so none pile up.
-        while host.consume_click(MOD_ID, OVERLAY_KEY) {}
+        for key in MOD_KEYS {
+            while host.consume_click(MOD_ID, key) {}
+        }
         self.with_state(|st| {
             let tick_start = Instant::now();
+            st.clock_game_time = self.speed.lock().map(|sp| !sp.normal()).unwrap_or(false);
             let prior_epoch = st.recipe_epoch;
             let mut s = snapshot(st, host);
             if prior_epoch.is_some() && prior_epoch == st.recipe_epoch && let Some(prev) = &st.last {
@@ -1311,6 +1519,19 @@ impl Hooks for Mod {
                 st.fullbright_pending = false;
                 if !host.fullbright() {
                     let _ = host.set_fullbright(true);
+                }
+            }
+            // A launch speed from `mineagent play --speed`, once per world join.
+            if s.in_world && s.integrated {
+                let rate = match self.speed.lock() {
+                    Ok(mut sp) if !sp.manifest_applied => {
+                        sp.manifest_applied = true;
+                        incident::manifest(&game_dir()).f("tickRate").filter(|r| (r - 20.0).abs() > 0.01)
+                    }
+                    _ => None,
+                };
+                if let Some(r) = rate {
+                    self.speed_now(host, &Json::obj().with("rate", r));
                 }
             }
             let snapshot_us = tick_start.elapsed().as_micros() as u64;
@@ -1351,6 +1572,48 @@ impl Hooks for Mod {
                             }
                             Err(_) => Json::obj().with("error", "overlay_unavailable"),
                         };
+                        let _ = req.reply.send(r);
+                        continue;
+                    }
+                    if req.tool == "mineagent.game_speed" {
+                        let r = match self.speed.lock() {
+                            Ok(mut sp) => match sp.change(&req.args) {
+                                Ok((cmds, status)) => {
+                                    if !cmds.is_empty() {
+                                        st.pending_bar = Some(sp.label());
+                                    }
+                                    let sent = Json::from(cmds.clone());
+                                    st.pending_cmds.extend(cmds);
+                                    status.with("sent", sent).with("inWorld", s.in_world).with("integrated", s.integrated)
+                                }
+                                Err(e) => Json::obj().with("error", "invalid_arguments").with("message", e),
+                            },
+                            Err(_) => Json::obj().with("error", "speed_unavailable"),
+                        };
+                        let _ = req.reply.send(r);
+                        continue;
+                    }
+                    if req.tool == "mineagent.incident_save" {
+                        let reason = mineagent_core::blackbox::slug(req.args.s("reason").unwrap_or("manual"));
+                        let speed = self.speed.lock().map(|sp| sp.status()).unwrap_or_default();
+                        let r = save_incident(&mut st.brain, &mut st.recorder, st.timing.detail(), speed, &s, &world, &reason,
+                            Json::obj().with("source", "tool"), req.args.s("note"));
+                        st.pending_bar = Some(format!("MineAgent: incident saved ({reason})"));
+                        let _ = req.reply.send(r);
+                        continue;
+                    }
+                    if req.tool == "mineagent.recorder_status" {
+                        let rec = &st.recorder;
+                        let gd = game_dir();
+                        let r = Json::obj()
+                            .with("recordedTicks", rec.first_seq().map(|f| rec.seq + 1 - f).unwrap_or(0))
+                            .with("windowTicks", mineagent_core::blackbox::WINDOW_TICKS)
+                            .with("lines", rec.len()).with("bytesInMemory", rec.bytes())
+                            .with("incidentsSaved", rec.incidents_saved)
+                            .with("incidentsDir", incident::incidents_dir(&gd).to_string_lossy().as_ref())
+                            .with("recent", incident::list(&gd, req.args.i("limit").unwrap_or(10).clamp(1, 100) as usize))
+                            .with("build", incident::build_info())
+                            .with("speed", self.speed.lock().map(|sp| sp.status()).unwrap_or_default());
                         let _ = req.reply.send(r);
                         continue;
                     }
@@ -1405,8 +1668,24 @@ impl Hooks for Mod {
                 let controls = mineagent_core::path::with_tick_budget(Duration::from_millis(6),
                     || st.brain.tick(&s, &world));
                 brain_us = started.elapsed().as_micros() as u64;
+                // Flight recorder: after the brain, so this tick's events and inputs are in it.
+                let lane = st.brain.timing_lane();
+                st.recorder.record(&s, &controls, lane,
+                    st.brain.events.events.iter().map(|e| (e.id, e.kind.as_str(), &e.data)), lane.0 != "idle", &world);
+                if self.save_key.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    st.recorder.request("manual-key", Json::obj().with("source", "key"));
+                }
+                for (reason, detail) in std::mem::take(&mut st.recorder.triggers) {
+                    let speed = self.speed.lock().map(|sp| sp.status()).unwrap_or_default();
+                    let r = save_incident(&mut st.brain, &mut st.recorder, st.timing.detail(), speed, &s, &world, &reason, detail, None);
+                    st.pending_bar = Some(format!("MineAgent: incident saved ({reason}): {}", r.s("saved").unwrap_or("?")));
+                }
                 controls
             };
+            run_commands(host, std::mem::take(&mut st.pending_cmds));
+            if let Some(bar) = st.pending_bar.take() {
+                let _ = host.show_action_bar(mod_api::Text::literal(bar));
+            }
             if st.brain.goals_dirty {
                 st.brain.goals_dirty = false;
                 let _ = std::fs::create_dir_all(goal_path().parent().unwrap());
@@ -1479,6 +1758,11 @@ impl Hooks for Mod {
             }
             "minecraft:block_changed_ack" => {
                 self.with_state(|st| st.pkt_ack = true);
+            }
+            "minecraft:ticking_state" => {
+                if let Ok(mut sp) = self.speed.lock() {
+                    sp.confirm();
+                }
             }
             _ => {}
         }

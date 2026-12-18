@@ -28,6 +28,8 @@ mod gravel;
 mod fieldcraft;
 pub mod speedrun;
 pub mod snapshot;
+pub mod blackbox;
+mod build_commit;
 
 pub use json::Json;
 

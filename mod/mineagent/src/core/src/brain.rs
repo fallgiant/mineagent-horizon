@@ -134,6 +134,9 @@ fn corner(a: &Json, key: &str) -> Option<BlockPos> {
 const TOOLS: &[(&str, &str, &[&str], &[&str])] = &[
     ("game.get_state", "Player position, health, food, air, inventory summary, nearby entities, controller status.", &["entities:boolean"], &[]),
     ("mineagent.bridge_status", "Mod version, instance name, world state and which controllers are active.", &[], &[]),
+    ("mineagent.game_speed", "Game speed (server tick rate; single player with cheats or operator). rate sets ticks per second (1-10000, 20 is normal), multiplier sets 20 x multiplier, action is up, down, reset, freeze, unfreeze, step (ticks), sprint (ticks) or query. In game: ] faster, [ slower, backslash normal.", &["rate:number", "multiplier:number", "action:string", "ticks:integer"], &[]),
+    ("mineagent.incident_save", "Save the flight recorder's last 5 minutes (player, inputs, nearby entities and blocks, brain events, run settings) as an incident folder now. Also F9 in game. Returns its path.", &["reason:string", "note:string"], &[]),
+    ("mineagent.recorder_status", "The flight recorder's memory use and the newest incident folders.", &["limit:integer"], &[]),
     ("agent.tools", "Discover tools by search words or exact name (compact, offset, limit).", &["search:string", "name:string", "compact:boolean", "offset:integer", "limit:integer"], &[]),
     ("agent.resume_loop", "Resume the event loop after a stop request. Cancelled jobs stay cancelled.", &[], &[]),
     ("agent.wait", "Events after a cursor (trusted chat, job/area/condition/danger decisions). Non-blocking in the mod; the MCP server long-polls.", &["after:integer", "all:boolean", "limit:integer"], &[]),
