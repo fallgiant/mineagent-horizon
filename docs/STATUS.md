@@ -13,6 +13,17 @@
 
 The [eleven supplied End reports](results/dec20/cycles-13-23.jsonl) cover runs 13 through 23 in order across successive development builds. Trial 1 is the mixed victory above. None of the ten subsequent cycle tests demonstrated a one-cycle kill. Trial 11 recorded three bed hits for 120.591 damage. Earlier bow use disqualified the attempt, and the controller later stopped after detecting an unsafe position.
 
+The [next cycle trial](results/dec20/cycle-24.jsonl) on build 244 confirmed one inbound hit for 28.027 damage before the next action was blocked. The dragon recovered that health. Across runs 13–24, no trial confirmed a one-cycle kill.
+
+[Six checkpoint replays](results/dec20/replays.jsonl) showed specific recoveries. All six later timed out before credits. The exit codes in this file describe clean client shutdown.
+
+* The miner escaped a side-fed shaft from Y=27 and entered the Nether 23.34 seconds after replay launch.
+* Two full inventories produced cooked chicken and a diamond pickaxe respectively, with the furnace or crafting table back in inventory.
+* The mangrove crossing ended with the boat recovered after 40.48 blocks of displacement. The food search subsequently stalled.
+* The two Nether replays escaped a canopy and a separate ledge. The latter visited 57 sampled positions but repeatedly rejected routes and failed to find a fortress.
+
+Build 244 uses source `65fbed8` and development selector `native-7ec3f5b-7f4ef2b602a1`. Its integrated run passed 2,235 core tests and 1,157 Python tests. The 18 native adapter tests passed separately on build 242. The installed fleet remains on build 209.
+
 The lab requests 200 TPS for fresh trials and 100 TPS for focused replays and fixtures. The client confirms simulation speed before handoff. Actual throughput varies with load. Trial clocks, inventory checks, the input audit and saved-world checks remain separate. Development builds use the isolated test selector.
 
 ## Installed fleet
