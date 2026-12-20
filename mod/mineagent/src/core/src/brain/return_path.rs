@@ -242,6 +242,15 @@ impl ReturnPath {
         self.footprint.contains(&p)
     }
 
+    // A pillar exit has no upward stair above the base. Check that the
+    // complete approach is still the exact suffix of the observed tape.
+    // The caller separately rechecks every tread and the pillar itself.
+    pub(super) fn shaft_spine(&self, s: &Snapshot, columns: &[BlockPos], remaining: usize) -> bool {
+        self.dimension == s.dimension && self.tick <= s.tick && self.surface_mouth.is_none()
+            && columns.last() == Some(&s.feet()) && columns.len() + remaining <= CAPACITY
+            && self.trail.iter().rev().take(columns.len()).eq(columns.iter().rev())
+    }
+
     // The new cuts must not evict any of the original mine exit. Revalidate
     // the complete observed spine, including the two treads over the mouth
     // after a diamond pocket rejoin. Never splice across a gap or side job.

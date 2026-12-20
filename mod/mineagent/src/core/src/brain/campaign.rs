@@ -458,11 +458,18 @@ impl Campaign {
         if self.awaiting || self.phase != "exploring"
             || !(matches!(self.last.s("strategy"), Some("approach_bank" | "deep_lake_probe" | "rejoin_lake_probe"))
                 || matches!(self.last.s("strategy"), Some("shaft_down" | "stone_stair"))
-                    && s.feet().y < 48 && s.count("iron_pickaxe") > 0
+                    // A shallow iron pocket can consume the uphill stair
+                    // immediately. Pack before the first cut removes the
+                    // last safe throw lane, just as on a deep descent.
+                    && (s.feet().y < 48 && s.count("iron_pickaxe") > 0
+                        || self.last.s("strategy") == Some("stone_stair") && s.feet().y >= 48
+                            && s.count("water_bucket") > 0
+                            && s.count("diamond_pickaxe") + s.count("netherite_pickaxe") > 0)
                     && self.stages.get(self.index).is_some_and(|a| a.b("discardSurplus") == Some(true)
                         && a.b("freshWorld") == Some(true) && a.s("goal") == Some("credits"))
                     && s.inventory.iter().take(36).filter(|it| it.is_none()).take(3).count() < 3)
-            || s.on_ground || s.vel.y > 0. || s.gliding || s.vehicle.is_some()
+            || (s.on_ground && (s.pos.y - s.feet().y as f64).abs() < 0.05)
+            || s.vel.y > 0. || s.gliding || s.vehicle.is_some()
             || s.in_water || s.in_lava || s.on_fire || s.damage_taken > 0. || s.hurt_time > 0
             || s.health < 16. || s.food < 16
             || !w.block(s.feet().down()).is_some_and(|b| b.full() && b.standable()
@@ -7242,6 +7249,44 @@ mod tests {
             assert_ne!(b.mission_status().s("phase"),Some("packing"));
             assert!(b.pending_inventory.is_empty());
         }
+    }
+
+    #[test]
+    fn shallow_ore_pocket_packs_uphill_before_mining_the_last_tread() {
+        let (mut b, mut s, mut w) = fixture();
+        s.pos.y = 60.;
+        s.integrated = true;
+        w.ground = 70;
+        for d in 0..=2 {
+            for h in 0..3 { w.set(s.feet().offset(0, d + h, d), "air"); }
+        }
+        s.inventory[..35].fill(Some(Item::new("stone_pickaxe", 1)));
+        s.inventory[0] = Some(Item::new("diamond_pickaxe", 1));
+        s.inventory[1] = Some(Item::new("water_bucket", 1));
+        s.inventory[2] = Some(Item::new("cooked_beef", 1));
+        s.inventory[9..12].fill(Some(Item::new("cobblestone", 64)));
+        s.inventory[12..15].fill(Some(Item::new("cobbled_deepslate", 64)));
+        s.inventory[15] = Some(Item::new("cobbled_deepslate", 1));
+        s.inventory[35] = None;
+        start(&mut b, &s, &w, goal("credits").with("freshWorld",true).with("discardSurplus",true));
+        let mut c = b.campaign.take().unwrap();
+        c.phase = "exploring";
+        c.last = Json::obj().with("strategy","stone_stair");
+        s.pos.y = 60.92;
+        s.vel.y = -0.08;
+        // Ground can lag one tick as the player starts to fall.
+        assert!(c.settling_bank(&s, &w));
+        s.on_ground = false;
+        s.pos.y = 60.77;
+        assert!(c.settling_bank(&s, &w));
+        s.on_ground = true;
+        s.pos.y = 60.;
+        s.millis += 200;
+        assert_eq!(b.campaign_plan(&mut c, &s, &w), None);
+        b.mission_tick(&s, &w);
+        assert_eq!(b.mission_status().s("phase"), Some("packing"));
+        assert!(b.pending_inventory.is_empty());
+        assert!(b.pending_look.is_some_and(|(_, pitch)| pitch < -30.));
     }
 
     #[test]

@@ -45,7 +45,7 @@ fn stackable(i: &Item) -> bool {
                 .any(|&(loose, block)| i.short() == loose || i.short() == block)
             || matches!(
                 i.short(),
-                "gravel"
+                "gravel" | "sulfur" | "cinnabar"
                     | "ender_pearl" | "ender_eye" | "blaze_rod" | "blaze_powder"
                     | "diamond" | "gold_nugget" | "iron_nugget" | "quartz" | "crying_obsidian"
                     | "soul_sand" | "nether_brick" | "fire_charge" | "bone" | "gunpowder"
@@ -358,6 +358,17 @@ impl Packing {
                         && full_stacks(s,it.short()) > 0).then_some((it.count,index))
                 }).min().map(|(_,index)| index)
             }).flatten())
+            // Plain mineral bands can fill two slots each before the first
+            // diamond. Only free a redundant storage stack. These minerals
+            // never count toward the scaffold reserve.
+            .or_else(|| (descent || probe).then(|| {
+                (9..36).filter_map(|index| {
+                    let it = s.item(index)?;
+                    (regular(it) && matches!(it.id.as_str(), "minecraft:cinnabar" | "minecraft:sulfur")
+                        && full_stacks(s, it.short()) > usize::from(it.count == 64))
+                        .then_some((it.count, index))
+                }).min().map(|(_, index)| index)
+            }).flatten())
             .or_else(|| (nether && free == 0).then(|| nether_tail(args, s, false)).flatten())?;
         // At the stone/deepslate transition a seven-item tail can be the
         // only space for the very next drop. Preserve both receiving stacks
@@ -604,7 +615,7 @@ fn probe_load(args: &Json, s: &Snapshot) -> bool {
 // Preserve receiving tails, hotbar stock and three whole stacks of this
 // material. The active probe must independently prove the next flight.
 fn gallery_load(args: &Json, s: &Snapshot, free: usize, slot: usize) -> Option<Snapshot> {
-    if free != 1 || s.inventory_pending || s.feet().y != crate::progression::deep_meal::BANK_Y
+    if free != 1 || s.inventory_pending || s.feet().y < crate::progression::deep_meal::BANK_Y
         || !(9..36).contains(&slot) || !probe_load(args, s)
     { return None; }
     let it = s.item(slot)?;
@@ -1294,6 +1305,45 @@ mod tests {
             assert!(!b.pack_supplies(&args,&s,&w));
             assert!(!b.make_pickup_room(&args,&s,&w));
             assert!(b.pending_inventory.is_empty() && b.pending_look.is_none());
+        }
+    }
+
+    #[test]
+    fn iron_descent_releases_only_duplicate_plain_minerals() {
+        for (id, count) in [("cinnabar", 39), ("sulfur", 31), ("potent_sulfur", 31)] {
+            let (mut s, args, mut w) = shaft_load();
+            s.inventory[9] = Some(Item::new(id, 64));
+            s.inventory[20] = Some(Item::new(id, count));
+            let f = s.feet();
+            for d in 1..=3 {
+                w.set(f.offset(d, 0, 0), "air");
+                w.set(f.offset(d, 1, 0), "air");
+            }
+            let mut b = Brain::new("test", "epoch".into());
+            let mut split = s.clone();
+            split.inventory[9].as_mut().unwrap().count = 20;
+            assert_eq!(Packing::default().merge(&split).is_some(), id != "potent_sulfur");
+            if id == "potent_sulfur" {
+                assert!(!b.pack_supplies(&args, &s, &w));
+                continue;
+            }
+            for flag in ["creditsRun", "freshWorld", "discardSurplus"] {
+                assert!(!b.pack_supplies(&args.clone().with(flag, false), &s, &w));
+            }
+            s.inventory[9].as_mut().unwrap().count = 63;
+            assert!(!b.pack_supplies(&args, &s, &w));
+            s.inventory[9].as_mut().unwrap().count = 64;
+            s.inventory[20].as_mut().unwrap().plain_stack = false;
+            assert!(!b.pack_supplies(&args, &s, &w));
+            s.inventory[20].as_mut().unwrap().plain_stack = true;
+            assert!(b.pack_supplies(&args, &s, &w));
+            (s.yaw, s.pitch) = b.pending_look.take().unwrap();
+            s.millis += 100;
+            assert!(b.pack_supplies(&args, &s, &w));
+            assert_eq!(b.pending_inventory.pop_front(), Some(InvOp::Throw {index: 20, all: true}));
+            s.inventory[20] = None;
+            assert_eq!(s.count(id), 64);
+            assert_eq!(s.count("cobblestone"), 192);
         }
     }
 

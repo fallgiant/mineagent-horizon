@@ -189,8 +189,10 @@ impl super::Campaign {
     // unlocks a real, dry continuation. Never commit the preview: the
     // live inventory and every movement are checked again after receipt.
     pub(in super::super) fn gallery_room(&self, after: &Snapshot, w: &dyn BlockView) -> bool {
-        self.stages.get(self.index).is_some_and(|stage|
-            self.deep_lake.gallery_preview(after, w, stage, &self.trail))
+        self.stages.get(self.index).is_some_and(|stage| {
+            self.deep_lake.gallery_preview(after, w, stage, &self.trail)
+                || self.deep_lake.descent_room(after, w, stage, &self.trail, self.heading)
+        })
     }
 }
 
@@ -566,10 +568,17 @@ impl Probe {
     // Never assume that mining the next flight will replenish supplies.
     fn shaft_return(&mut self, s: &Snapshot, w: &dyn BlockView, stage: &Json) -> bool {
         let base = self.columns.first().copied().unwrap_or_else(|| s.feet());
+        // The ordinary budget includes five flat flights. Any extension
+        // must fund the entire new bore *in addition* to the pillar.
+        let extra = if self.flat >= FLAT_LEGS {
+            self.gallery_limit().saturating_sub(self.flat) * 2 * FLIGHT as u32
+        } else {
+            0
+        };
         if base.y > 0
             || base.y <= BANK_Y
             || stage.get("lakeSearchLegs").is_some()
-            || !deep_meal::equipped_with_return(s, self.flat, PILLAR)
+            || !deep_meal::equipped_with_return(s, self.flat.min(FLAT_LEGS), PILLAR + extra)
             || s.inventory
                 .iter()
                 .take(36)
@@ -1041,7 +1050,7 @@ impl Probe {
     }
 
     fn gallery_preview(&self, after: &Snapshot, w: &dyn BlockView, stage: &Json, trail: &ReturnPath) -> bool {
-        if self.done || self.rejoining || self.mouth.is_some() || self.shaft
+        if self.done || self.rejoining || self.mouth.is_some()
             || self.end != Some(after.feet()) || self.flat < FLAT_LEGS
             || self.flat >= self.gallery_limit() || stage.get("lakeSearchLegs").is_some()
             || !authorized(stage) || !deep_meal::gallery_ready(after, self.flat)
@@ -1051,6 +1060,43 @@ impl Probe {
         let mut test = self.clone();
         test.direct(after, w, stage, trail, 0).is_some_and(|moves|
             test.decision == "gallery" && !moves.is_empty())
+    }
+
+    // Between flights a single free slot is enough only if every
+    // forthcoming drop fits its existing stack. Preview the actual cuts
+    // before spending surplus. No route or permission is granted here.
+    fn descent_room(
+        &self, after: &Snapshot, w: &dyn BlockView, stage: &Json, trail: &ReturnPath, heading: u32,
+    ) -> bool {
+        if self.done || self.rejoining || self.legs == 0 || self.flat != 0
+            || self.end != Some(after.feet()) || after.feet().y <= BANK_Y
+            || stage.get("lakeSearchLegs").is_some() || !authorized(stage)
+        {
+            return false;
+        }
+        let mut test = self.clone();
+        let Some(steps) = test.direct(after, w, stage, trail, heading) else {
+            return false;
+        };
+        if test.decision != "descend" { return false; }
+        let mut room = std::collections::BTreeMap::<String, u32>::new();
+        for p in steps.iter().flat_map(|m| &m.breaks) {
+            let Some(b) = w.block(*p) else { return false; };
+            let id = match b.id.as_str() {
+                "stone" => "cobblestone",
+                "deepslate" => "cobbled_deepslate",
+                "dirt" | "tuff" | "granite" | "andesite" | "diorite" => b.id.as_str(),
+                _ => return false,
+            };
+            let left = room.entry(id.to_owned()).or_insert_with(|| {
+                after.inventory.iter().take(36).flatten()
+                    .filter(|it| it.plain_stack && it.short() == id)
+                    .map(|it| 64u32.saturating_sub(it.count)).sum()
+            });
+            if *left == 0 { return true; }
+            *left -= 1;
+        }
+        false
     }
 
     fn direct(
@@ -1127,7 +1173,6 @@ impl Probe {
         let gallery_limit = self.gallery_limit();
         let extend = self.flat >= FLAT_LEGS
             && !surface
-            && !self.shaft
             && self.end == Some(start)
             && stage.get("lakeSearchLegs").is_none()
             && self.flat < gallery_limit
@@ -1192,9 +1237,12 @@ impl Probe {
             if extend {
                 let remaining = (gallery_limit - self.flat) as usize * FLIGHT as usize;
                 let departure = self.columns.get(..=self.exit_len)?;
-                if !trail.gallery_spine(s, w, departure, remaining, self.witnessed_exit) {
-                    return None;
-                }
+                let recorded = if self.shaft {
+                    trail.shaft_spine(s, &self.columns, remaining)
+                } else {
+                    trail.gallery_spine(s, w, departure, remaining, self.witnessed_exit)
+                };
+                if !recorded { return None; }
             }
             let exit = trail
                 .route(s, w)
@@ -2882,6 +2930,65 @@ mod tests {
                 assert!(p.done);
             }
         }
+    }
+
+    #[test]
+    fn pillar_exit_funds_a_long_gallery_only_with_a_live_return() {
+        let (mut s, mut w, mut trail, stage) = shaft_mine();
+        let base = s.feet();
+        let mut probe = Probe::default();
+        trail.observe(&s, &w, true);
+        while probe.flat < FLAT_LEGS {
+            let steps = probe.leg(&s, &w, &stage, &trail, 0).unwrap();
+            for m in steps { land(&mut s, &mut w, &mut trail, &m); }
+        }
+        assert!(probe.shaft);
+        assert_eq!(s.feet().y, BANK_Y);
+        for fault in ["wear", "stock", "cap", "water", "broken", "missing"] {
+            let mut sample = s.clone();
+            let mut grid = w.clone();
+            let mut plan = stage.clone();
+            let empty = ReturnPath::default();
+            match fault {
+                "wear" => sample.inventory[0].as_mut().unwrap().damage = 1300,
+                "stock" => sample.inventory[6].as_mut().unwrap().count -= 1,
+                "cap" => plan.set("lakeSearchLegs", 50),
+                "water" => grid.set(base.offset(0, 60, 0), "water"),
+                "broken" => grid.set(probe.columns[2].down(), "air"),
+                _ => (),
+            }
+            let tape = if fault == "missing" { &empty } else { &trail };
+            assert!(!probe.gallery_preview(&sample, &grid, &plan, tape), "{fault}");
+        }
+        for _ in FLAT_LEGS..deep_meal::LONG_GALLERY {
+            assert!(probe.gallery_preview(&s, &w, &stage, &trail));
+            let moves = probe.leg(&s, &w, &stage, &trail, 0).unwrap();
+            for m in moves { land(&mut s, &mut w, &mut trail, &m); }
+            assert!(trail.route(&s, &w).is_some());
+        }
+        assert_eq!(probe.flat, deep_meal::LONG_GALLERY);
+        assert!(probe.leg(&s, &w, &stage, &trail, 0).is_none());
+        assert_eq!(probe.decision, "leg_budget");
+    }
+
+    #[test]
+    fn spare_slot_is_protected_only_when_an_actual_flight_needs_it() {
+        let (mut s, mut w, mut trail, stage) = mine();
+        let mut probe = Probe::default();
+        let first = probe.leg(&s, &w, &stage, &trail, 0).unwrap();
+        for m in first { land(&mut s, &mut w, &mut trail, &m); }
+        let at = s.feet();
+        let mut after = s.clone();
+        after.inventory[4..34].fill(Some(crate::snapshot::Item::new("cobblestone", 64)));
+        assert!(probe.descent_room(&after, &w, &stage, &trail, 0));
+        after.inventory[4].as_mut().unwrap().count = 52;
+        assert!(!probe.descent_room(&after, &w, &stage, &trail, 0));
+        w.set(at.offset(1, -1, 0), "deepslate");
+        assert!(probe.descent_room(&after, &w, &stage, &trail, 0));
+        assert!(!probe.descent_room(&after, &w, &stage.clone().with("allowBreak", false), &trail, 0));
+        after.hurt_time = 1;
+        assert!(!probe.descent_room(&after, &w, &stage, &trail, 0));
+        assert_eq!(probe.legs, 1, "previews spend no flight");
     }
 
     #[test]
