@@ -13,6 +13,7 @@ mod shore_replay;
 mod dune;
 #[path = "mineral_exit.rs"]
 mod mineral_exit;
+use super::prospect::shelf::Mineral;
 #[path = "timber_exit.rs"]
 mod timber_exit;
 #[path = "vertical.rs"]
@@ -1411,7 +1412,7 @@ impl Brain {
                     !vertical::retain_gravel_exit(s, w, &self.nav.moves)
                 } else if c.last.s("strategy") == Some("shelf_descent") {
                     self.nav.moves.iter().skip(self.nav.index).take(2)
-                        .any(|m| !super::prospect::shelf::retain(s,w,m,c.last.b("diamondShelf")==Some(true)))
+                        .any(|m| !super::prospect::shelf::retain(s,w,m,if c.last.b("diamondShelf")==Some(true) { Mineral::Diamond } else if c.last.b("ironShelf")==Some(true) { Mineral::Iron } else { Mineral::Obsidian }))
                 } else if c.last.s("strategy") == Some("shaft_down") {
                     // The executor may advance over the completed move and
                     // issue the next swing on this very landing tick.
@@ -4316,9 +4317,12 @@ impl Brain {
             }
         } else if fresh_scout && stage.s("goal") == Some("credits")
             && stage.b("explore") != Some(false) && c.shelf_attempts.len() < 4
-            && (diamond_scout || ids.contains(&"obsidian"))
+            && (diamond_scout || ids.contains(&"obsidian")
+                || ids.contains(&"iron_ore") && allow_break && c.stationary_surveys >= 2
+                    && next.i("nearbyMatches") == Some(0)
+                    && w.block(origin.down().down()).is_some_and(|b| b.is_air()))
             && let Some(moves) = super::prospect::shelf::route(s,w,&c.ore_surveys,
-                &c.shelf_attempts, diamond_scout)
+                &c.shelf_attempts, if diamond_scout { Mineral::Diamond } else if ids.contains(&"iron_ore") { Mineral::Iron } else { Mineral::Obsidian })
         {
             // When a cave ceiling blocks every straight descent, keep
             // the roof intact until there is a known lower landing. If
@@ -4332,6 +4336,7 @@ impl Brain {
             goal = Goal::Block(moves.last().unwrap().to);
             surface_walk = Some(moves);
             c.last.set("diamondShelf", diamond_scout);
+            c.last.set("ironShelf", ids.contains(&"iron_ore"));
             strategy = "shelf_descent";
         } else if allow_break && stage.b("freshWorld") == Some(true)
             && next.s("kind") == Some("scout") && ids.contains(&"iron_ore")

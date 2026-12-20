@@ -92,13 +92,45 @@ fn edge(s: &Snapshot, ctx: &PathContext<'_>, from: BlockPos, to: BlockPos) -> Op
 // replaces an ore pick at three uses. Keep one further use so it remains
 // eligible for the next vein. The obsidian route cannot borrow a stone
 // pick, because only marked diamond surveys use tunnel_pick.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::brain) enum Mineral {
+    Iron,
+    Diamond,
+    Obsidian,
+}
+
 struct Budget {
     ore: u32,
     rock: u32,
 }
 
 impl Budget {
-    fn read(s: &Snapshot, diamond: bool) -> Option<Self> {
+    fn read(s: &Snapshot, mineral: Mineral) -> Option<Self> {
+        if mineral == Mineral::Iron {
+            let uses = s
+                .inventory
+                .iter()
+                .take(36)
+                .flatten()
+                .filter(|i| {
+                    i.count == 1
+                        && matches!(
+                            i.short(),
+                            "stone_pickaxe"
+                                | "copper_pickaxe"
+                                | "iron_pickaxe"
+                                | "diamond_pickaxe"
+                                | "netherite_pickaxe"
+                        )
+                })
+                .filter_map(|i| i.durability_left())
+                .max()?;
+            return Some(Self {
+                ore: uses.checked_sub(4)?,
+                rock: 0,
+            });
+        }
+        let diamond = mineral == Mineral::Diamond;
         let stocked = || {
             s.inventory
                 .iter()
@@ -165,7 +197,12 @@ impl Budget {
     }
 }
 
-pub(in crate::brain) fn retain(s: &Snapshot, w: &dyn BlockView, m: &Move, diamond: bool) -> bool {
+pub(in crate::brain) fn retain(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    m: &Move,
+    mineral: Mineral,
+) -> bool {
     let cost = |b: &crate::blocks::BlockInfo| inventory::best_break_ticks(s, b);
     let mut ctx = PathContext::new(w, &cost);
     ctx.allow_water = false;
@@ -173,10 +210,10 @@ pub(in crate::brain) fn retain(s: &Snapshot, w: &dyn BlockView, m: &Move, diamon
         && !(m.breaks.contains(&s.feet().down()) && base(w, s.feet().down()))
         && edge(s, &ctx, m.from, m.to).is_some_and(|now| {
             now.breaks.iter().all(|p| m.breaks.contains(p))
-                && (!diamond
+                && (mineral == Mineral::Obsidian
                     || now.breaks.is_empty()
                     || !s.on_ground
-                    || Budget::read(s, true).is_some_and(|b| b.funds(w, std::iter::once(&now))))
+                    || Budget::read(s, mineral).is_some_and(|b| b.funds(w, std::iter::once(&now))))
         })
 }
 
@@ -185,9 +222,13 @@ pub(in crate::brain) fn route(
     w: &dyn BlockView,
     recent: &[BlockPos],
     avoid: &[BlockPos],
-    diamond: bool,
+    mineral: Mineral,
 ) -> Option<Vec<Move>> {
-    let depth: i32 = if diamond { -52 } else { -48 };
+    let depth: i32 = match mineral {
+        Mineral::Iron => 18,
+        Mineral::Diamond => -52,
+        Mineral::Obsidian => -48,
+    };
     let f = s.feet();
     if f.y <= depth.max(w.min_y() + 6)
         || !s.integrated
@@ -227,7 +268,7 @@ pub(in crate::brain) fn route(
     {
         return None;
     }
-    let budget = Budget::read(s, diamond)?;
+    let budget = Budget::read(s, mineral)?;
     let cost = |b: &crate::blocks::BlockInfo| inventory::best_break_ticks(s, b);
     let mut ctx = PathContext::new(w, &cost);
     ctx.allow_water = false;
@@ -306,6 +347,26 @@ mod tests {
     }
 
     #[test]
+    fn iron_approach_uses_a_stone_pick_only_above_the_iron_layer() {
+        let (mut s, mut w) = ledge();
+        let f = s.feet();
+        for i in 1..=5 {
+            corridor(&mut w, f.offset(i, 0, 0));
+        }
+        w.set(f.offset(5, -2, 0), "stone");
+        s.inventory[0] = Some(worn("stone_pickaxe", 54));
+        let path = route(&s, &w, &[f], &[], Mineral::Iron).unwrap();
+        assert_eq!(path.last().unwrap().to, f.offset(5, -1, 0));
+        assert!(route(&s, &w, &[f], &[], Mineral::Diamond).is_none());
+        s.inventory[0] = Some(worn("stone_pickaxe", 4));
+        assert!(!retain(&s, &w, &path[0], Mineral::Iron));
+        assert!(route(&s, &w, &[f], &[], Mineral::Iron).is_none());
+        s.inventory[0] = Some(worn("stone_pickaxe", 54));
+        s.pos.y = 18.;
+        assert!(route(&s, &w, &[], &[], Mineral::Iron).is_none());
+    }
+
+    #[test]
     fn stone_backed_shelf_counts_only_eligible_cuts_and_reserves_the_ore_pick() {
         let (mut s, mut w) = ledge();
         let f = s.feet();
@@ -316,10 +377,10 @@ mod tests {
         s.inventory[0] = Some(worn("iron_pickaxe", 9));
         s.inventory[8] = Some(worn("stone_pickaxe", 25));
         s.selected = 8;
-        let plan = |s: &Snapshot| route(s, &w, &[f], &[], true);
+        let plan = |s: &Snapshot| route(s, &w, &[f], &[], Mineral::Diamond);
         let path = plan(&s).unwrap();
         assert_eq!(path.iter().map(|m| m.breaks.len()).sum::<usize>(), 13);
-        assert!(route(&s, &w, &[f], &[], false).is_none());
+        assert!(route(&s, &w, &[f], &[], Mineral::Obsidian).is_none());
         s.food = 15;
         assert!(plan(&s).is_none());
         s.food = 20;
@@ -331,9 +392,9 @@ mod tests {
         s.inventory[8] = Some(worn("stone_pickaxe", 10));
         assert!(plan(&s).is_none());
         s.inventory[0] = Some(worn("iron_pickaxe", 4));
-        assert!(retain(&s, &w, &path[0], true));
+        assert!(retain(&s, &w, &path[0], Mineral::Diamond));
         s.inventory[8] = None;
-        assert!(!retain(&s, &w, &path[0], true));
+        assert!(!retain(&s, &w, &path[0], Mineral::Diamond));
     }
 
     #[test]
@@ -344,17 +405,21 @@ mod tests {
         corridor(&mut w, q);
         w.set(q.down().down(), "stone");
         s.inventory[0] = Some(worn("iron_pickaxe", 7));
-        let path = route(&s, &w, &[f], &[], true).unwrap();
+        let path = route(&s, &w, &[f], &[], Mineral::Diamond).unwrap();
         assert_eq!(path[0].breaks.len(), 3);
         s.inventory[0] = Some(worn("iron_pickaxe", 6));
-        assert!(route(&s, &w, &[f], &[], true).is_none());
+        assert!(route(&s, &w, &[f], &[], Mineral::Diamond).is_none());
         for p in [q.down(), q, q.up()] {
             w.set(p, "air");
         }
         s.inventory[0] = Some(worn("iron_pickaxe", 4));
-        assert!(route(&s, &w, &[f], &[], true).unwrap()[0].breaks.is_empty());
+        assert!(
+            route(&s, &w, &[f], &[], Mineral::Diamond).unwrap()[0]
+                .breaks
+                .is_empty()
+        );
         s.inventory[0] = Some(worn("iron_pickaxe", 3));
-        assert!(route(&s, &w, &[f], &[], true).is_none());
+        assert!(route(&s, &w, &[f], &[], Mineral::Diamond).is_none());
     }
 
     #[test]
@@ -370,19 +435,19 @@ mod tests {
                 corridor(&mut w, q);
             }
             let end = points.last().unwrap().down();
-            assert!(route(&s, &w, &[f], &[], true).is_none());
+            assert!(route(&s, &w, &[f], &[], Mineral::Diamond).is_none());
             w.set(end.down(), "stone");
-            let moves = route(&s, &w, &[f], &[], true).unwrap();
+            let moves = route(&s, &w, &[f], &[], Mineral::Diamond).unwrap();
             assert_eq!(moves.len(), points.len());
             assert_eq!(moves.last().unwrap().to, end);
             let mut traversed = vec![f.down()];
             for m in &moves {
-                assert!(retain(&s, &w, m, true));
+                assert!(retain(&s, &w, m, Mineral::Diamond));
                 assert!(m.place.is_none() && !m.sprint);
                 assert!(m.breaks.iter().all(|q| !traversed.contains(q)));
                 traversed.push(m.to.down());
             }
-            assert!(route(&s, &w, &[f, points[3]], &[], true).is_none());
+            assert!(route(&s, &w, &[f, points[3]], &[], Mineral::Diamond).is_none());
             for (cell, id) in [
                 (points[2].down(), "air"),
                 (points[2].up(), "gravel"),
@@ -392,11 +457,17 @@ mod tests {
             ] {
                 let mut bad = w.clone();
                 bad.set(cell, id);
-                assert!(!retain(&s, &bad, &moves[2], true), "{cell:?} {id}");
-                assert!(route(&s, &bad, &[f], &[], true).is_none(), "{cell:?} {id}");
+                assert!(
+                    !retain(&s, &bad, &moves[2], Mineral::Diamond),
+                    "{cell:?} {id}"
+                );
+                assert!(
+                    route(&s, &bad, &[f], &[], Mineral::Diamond).is_none(),
+                    "{cell:?} {id}"
+                );
             }
             w.set(end.down(), "air");
-            assert!(!retain(&s, &w, moves.last().unwrap(), true));
+            assert!(!retain(&s, &w, moves.last().unwrap(), Mineral::Diamond));
         }
     }
 
@@ -421,13 +492,13 @@ mod tests {
             pos: f.offset(3, 0, 4).bottom_center(),
             ..Default::default()
         });
-        let moves = route(&s, &w, &[f], &[], true).unwrap();
-        assert!(retain(&s, &w, &moves[2], true));
+        let moves = route(&s, &w, &[f], &[], Mineral::Diamond).unwrap();
+        assert!(retain(&s, &w, &moves[2], Mineral::Diamond));
         for y in 0..=2 {
             w.set(f.offset(3, y, 1), "air");
         }
-        assert!(!retain(&s, &w, &moves[2], true));
-        assert!(route(&s, &w, &[f], &[], true).is_none());
+        assert!(!retain(&s, &w, &moves[2], Mineral::Diamond));
+        assert!(route(&s, &w, &[f], &[], Mineral::Diamond).is_none());
     }
 
     #[test]
@@ -443,7 +514,7 @@ mod tests {
         for (x, z) in [(4, 0), (0, 6)] {
             w.set(f.offset(x, -2, z), "stone");
         }
-        let plan = |s: &Snapshot, avoid: &[BlockPos]| route(s, &w, &[f], avoid, true);
+        let plan = |s: &Snapshot, avoid: &[BlockPos]| route(s, &w, &[f], avoid, Mineral::Diamond);
         let open = f.offset(0, 0, 1);
         assert_eq!(plan(&s, &[]).unwrap()[0].to, open);
         let cut = f.offset(1, 0, 0);
