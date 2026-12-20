@@ -261,6 +261,7 @@ pub(super) struct Campaign {
     stage_failures: u32,
     entered: bool,
     last_failure: String,
+    interrupted_bank: Option<(BlockPos, u64)>,
     death: Option<(u64, bool)>,
     reclaim: super::reclaim::Reclaim,
     campaign_input: Option<Controls>,
@@ -619,6 +620,7 @@ impl Campaign {
     }
 
     fn reset_stage_routes(&mut self) {
+        self.interrupted_bank = None;
         self.gate_return = Default::default();
         self.pack = Default::default();
         self.departure = Default::default();
@@ -952,6 +954,7 @@ impl Brain {
             stage_failures: 0,
             entered: false,
             last_failure: String::new(),
+            interrupted_bank: None,
             death: None,
             reclaim: Default::default(),
             campaign_input: None,
@@ -1381,7 +1384,7 @@ impl Brain {
                     self.nav.moves.get(self.nav.index).is_some_and(|m|
                         return_path::dry_step(s,w,m.from,m.to,m.kind).is_none()
                             || return_path::dry_step(s,w,m.to,m.from,crate::path::MoveKind::Descend).is_none())
-                } else if c.last.s("strategy") == Some("rejoin_lake_probe")
+                } else if matches!(c.last.s("strategy"), Some("rejoin_lake_probe" | "rejoin_obsidian_bank"))
                     || (c.last.s("strategy") == Some("leave_stone_stair") && c.trail.from_surface_probe()) {
                     self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
                         return_path::dry_step(s,w,m.from,m.to,m.kind).is_none())
@@ -3302,6 +3305,17 @@ impl Brain {
             .map(|id| id.trim_start_matches("minecraft:"))
             .collect();
         let allow_break = stage.b("allowBreak").unwrap_or(stage.s("goal") == Some("credits"));
+        // A mob retreat can displace a pinned gather beyond the local survey.
+        // Keep one short-lived return across an interrupted change of face.
+        if next.s("kind") == Some("gather") && next.b("noTerrainEdits") == Some(true)
+            && allow_break && stage.b("freshWorld") == Some(true) && stage.s("goal") == Some("credits")
+            && c.retries <= 2 && (1..10).contains(&s.count("obsidian"))
+            && matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+            && let Some(p) = observed_block(next)
+            && w.block(p).is_some_and(|b| b.id == "obsidian")
+        {
+            c.interrupted_bank = Some((p, s.tick.saturating_add(600)));
+        }
         // A wooden spare can fund the walk out but cannot mine iron. Once
         // the iron planner spends its tier-specific climb reserve, retain
         // that decision across higher treads where the budget shrinks.
@@ -3809,6 +3823,18 @@ impl Brain {
                 goal = Goal::Block(last.to);
                 surface_walk = Some(moves);
                 strategy = "leave_bank_pocket";
+            } else if seek_bank && fresh_scout && stage.s("goal") == Some("credits")
+                && stage.b("explore") != Some(false) && c.stationary_surveys < 2
+                && s.on_ground && !s.in_water && !s.in_lava && !s.using_item
+                && let Some((p, until)) = c.interrupted_bank.take()
+                && s.tick < until
+                && let Some(moves) = crate::progression::obsidian::rejoin(s,w,p)
+                && moves.iter().all(|m| return_path::dry_step(s,w,m.from,m.to,m.kind).is_some())
+                && let Some(last) = moves.last()
+            {
+                goal = Goal::Block(last.to);
+                surface_walk = Some(moves);
+                strategy = "rejoin_obsidian_bank";
             } else if seek_bank
                 && c.stationary_surveys < 2
                 && let Some(p) = c.speedcast.survey_mining_bank(s,w,
@@ -4658,11 +4684,15 @@ fn footing(w: &dyn BlockView, p: BlockPos) -> bool {
         })
 }
 
-fn alternate_face(s: &Snapshot, w: &dyn BlockView, next: &Json, attempt: u32) -> Option<BlockPos> {
+fn observed_block(next: &Json) -> Option<BlockPos> {
     let [x, y, z] = next.get("observedAt")?.as_array()?.as_slice() else {
         return None;
     };
-    let p = BlockPos::new(x.as_i64()? as i32, y.as_i64()? as i32, z.as_i64()? as i32);
+    Some(BlockPos::new(x.as_i64()? as i32, y.as_i64()? as i32, z.as_i64()? as i32))
+}
+
+fn alternate_face(s: &Snapshot, w: &dyn BlockView, next: &Json, attempt: u32) -> Option<BlockPos> {
+    let p = observed_block(next)?;
     if !w.block(p).is_some_and(|b| b.breakable() && !b.is_air() && !b.dangerous) {
         return None;
     }
@@ -11361,6 +11391,46 @@ mod tests {
         let logs = Json::obj().with("kind", "scout").with("lookFor", vec!["oak_log"]);
         b.scout(&mut c, &s, &w, &stage, &logs);
         assert_eq!(c.stone_loop, None);
+    }
+
+    #[test]
+    fn displaced_obsidian_pin_gets_one_verified_walk_after_a_meal() {
+        let (mut b, mut s, mut w) = fixture();
+        s.integrated = true;
+        s.inventory[0] = Some(Item::new("obsidian", 1));
+        s.inventory[1] = Some(Item::new("diamond_pickaxe", 1));
+        let t = s.feet().offset(24, -1, 0);
+        w.set(t, "obsidian");
+        let stage = goal("credits").with("freshWorld", true).with("allowBreak", true);
+        start(&mut b, &s, &w, stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        let pin = Json::obj().with("kind", "gather").with("observedAt", t.arr()).with("noTerrainEdits", true);
+        c.last = Json::obj().with("phase", "target_stalled");
+        b.campaign_failure(&mut c, &s, "target_stalled", &pin);
+        b.scout(&mut c, &s, &w, &stage, &pin);
+        assert_eq!(c.interrupted_bank.map(|v| v.0), Some(t));
+        b.nav.stop();
+        b.nav_task = None;
+        s.tick += 40;
+        s.millis += 2000;
+        c.last = Json::obj().with("phase", "needs_assistance");
+        let hint = Json::obj().with("kind", "scout").with("lookFor", vec!["obsidian", "water"]);
+        b.scout(&mut c, &s, &w, &stage, &hint);
+        assert_eq!(c.last.s("strategy"), Some("rejoin_obsidian_bank"), "{}", c.last);
+        assert!(c.interrupted_bank.is_none());
+        assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
+        let arrival = b.nav.moves.last().unwrap().to;
+        assert!(crate::progression::obsidian::stance(&w, t, arrival));
+        assert!(b.nav.moves.iter().all(|m| m.breaks.is_empty() && m.place.is_none()));
+
+        s.entities.push(pressure_mob(1,"minecraft:witch",24.,1.));
+        assert!(crate::progression::obsidian::rejoin(&s,&w,t).is_none());
+        s.entities.clear();
+        w.set(t.down(), "lava");
+        assert!(crate::progression::obsidian::rejoin(&s,&w,t).is_none());
+        w.set(t.down(), "stone");
+        w.set(t, "air");
+        assert!(crate::progression::obsidian::rejoin(&s,&w,t).is_none());
     }
 
     #[test]

@@ -68,6 +68,15 @@ pub(super) fn reachable(s: &Snapshot, w: &dyn BlockView, t: BlockPos) -> bool {
     if stances.is_empty() {
         return false;
     }
+    dry_plan(w, s.feet(), stances, 144).complete
+}
+
+fn dry_plan(
+    w: &dyn BlockView,
+    start: BlockPos,
+    stances: Vec<Goal>,
+    budget: usize,
+) -> path::PlanResult {
     let mut ctx = PathContext::new(w, &|_| None);
     ctx.allow_break = false;
     ctx.allow_place = false;
@@ -75,33 +84,87 @@ pub(super) fn reachable(s: &Snapshot, w: &dyn BlockView, t: BlockPos) -> bool {
     ctx.allow_sprint = false;
     ctx.allow_parkour = false;
     ctx.max_fall = 1;
-    path::plan(&ctx, s.feet(), &Goal::Any(stances), 144).complete
+    path::plan(&ctx, start, &Goal::Any(stances), budget)
+}
+
+// A retreat can strand us outside even the extended shore survey. Only
+// return to a pin already issued by the planner, never infer a new vein.
+pub(crate) fn rejoin(s: &Snapshot, w: &dyn BlockView, t: BlockPos) -> Option<Vec<path::Move>> {
+    if !survey_ready(s)
+        || !(1..10).contains(&s.count("obsidian"))
+        || s.count("diamond_pickaxe") + s.count("netherite_pickaxe") == 0
+        || !(37..=40 * 40).contains(&t.dist_sqr(s.feet()))
+        || !w
+            .block(t)
+            .is_some_and(|b| b.id == "obsidian" && b.breakable())
+        || !free_edge(w, t)
+        || contested(s, t)
+    {
+        return None;
+    }
+    let stances = goals(w, t);
+    if stances.is_empty() {
+        return None;
+    }
+    let plan = dry_plan(w, s.feet(), stances, 384);
+    (plan.complete && (1..=48).contains(&plan.moves.len())).then_some(plan.moves)
+}
+
+fn contested(s: &Snapshot, t: BlockPos) -> bool {
+    s.entities.iter().any(|e| {
+        e.alive
+            && (e.hostile || e.targeting_me || e.fuse_lit)
+            && e.pos.distance_sqr(t.center()) < 16. * 16.
+    })
+}
+
+fn free_edge(w: &dyn BlockView, p: BlockPos) -> bool {
+    safe(w, p)
+        && SIDES.iter().all(|&(x, z)| {
+            // Exclude both a frame base next to a pillar and the first
+            // pillar block next to its base when viewed from higher ground.
+            [-1, 1].into_iter().all(|dy| {
+                w.block(p.offset(x, dy, z))
+                    .is_some_and(|b| !matches!(b.id.as_str(), "nether_portal" | "obsidian"))
+            })
+        })
+}
+
+fn survey_ready(s: &Snapshot) -> bool {
+    s.integrated
+        && s.in_world
+        && !s.dead
+        && !s.creative
+        && s.on_ground
+        && !s.in_water
+        && !s.in_lava
+        && !s.on_fire
+        && s.hurt_time == 0
+        && s.damage_taken == 0.
+        && s.vehicle.is_none()
+        && !s.gliding
+        && s.health >= 14.
+        && s.food >= 12
+        && !s
+            .players
+            .iter()
+            .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        && !s.entities.iter().any(|e| {
+            e.is_player
+                || e.short_kind() == "player"
+                || e.alive
+                    && (e.hostile || e.targeting_me || e.fuse_lit)
+                    && e.pos.distance_sqr(s.pos) < 16. * 16.
+        })
 }
 
 // Only the two possible shoreline levels just beyond the six-block
 // survey. Use a ray to the top face (a centre ray clips the near lip).
 pub(super) fn fringe(s: &Snapshot, w: &dyn BlockView) -> Vec<BlockPos> {
     let f = s.feet();
-    if !s.integrated
-        || s.dead
-        || s.creative
-        || !s.on_ground
-        || s.in_water
-        || s.in_lava
-        || s.on_fire
-        || f.y > -8
-        || s.health < 14.
-        || s.food < 12
-        || s.players
-            .iter()
-            .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
-        || s.entities.iter().any(|e| {
-            e.is_player
-                || e.alive
-                    && (e.hostile || e.targeting_me || e.fuse_lit)
-                    && e.pos.distance_sqr(s.pos) < 16. * 16.
-        })
-    {
+    // On the surface, only extend an existing harvest. A random portal
+    // ruin is not evidence of a nearby cooling operation.
+    if !survey_ready(s) || (f.y > -8 && !(1..10).contains(&s.count("obsidian"))) {
         return Vec::new();
     }
     // One chunk along either shore. Bound the expensive checks even on
@@ -124,14 +187,9 @@ pub(super) fn fringe(s: &Snapshot, w: &dyn BlockView) -> Vec<BlockPos> {
     found
         .into_iter()
         .take(96)
-        .filter(|&p| {
-            safe(w, p)
-                && SIDES.iter().all(|&(x, z)| {
-                    w.block(p.offset(x, 1, z))
-                        .is_some_and(|b| !matches!(b.id.as_str(), "nether_portal" | "obsidian"))
-                })
-        })
+        .filter(|&p| free_edge(w, p))
         .take(8)
+        .filter(|&p| !contested(s, p))
         .filter(|p| {
             crate::combat::line_of_sight(
                 w,
@@ -182,6 +240,36 @@ mod tests {
             sim.give(2, "obsidian", count);
         }
         assert_eq!(sim.snapshot().count("obsidian"), 10);
+    }
+
+    #[test]
+    fn partial_surface_harvest_checks_the_next_visible_dry_edge() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let t = sim.snapshot().feet().offset(10, -1, 0);
+        sim.world.set(t, "obsidian");
+        sim.give(0, "diamond_pickaxe", 1);
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        assert!(fringe(&s, &sim.world).is_empty());
+        sim.give(1, "obsidian", 1);
+        s.inventory = sim.snapshot().inventory;
+        assert_eq!(fringe(&s, &sim.world), vec![t]);
+        let mut survey = super::super::Survey::new(&s, &sim.world);
+        survey.pinned = true;
+        survey.dig = true;
+        survey.can_cast = true;
+        let step = survey.portal();
+        assert_eq!(
+            step.get("observedAt"),
+            Some(&crate::Json::from(t.arr())),
+            "{step}"
+        );
+        assert_eq!(step.b("noTerrainEdits"), Some(true));
+        sim.world.set(t.offset(1, 1, 0), "obsidian");
+        assert!(fringe(&s, &sim.world).is_empty());
+        sim.world.set(t.offset(1, 1, 0), "air");
+        sim.world.set(t.down(), "lava");
+        assert!(fringe(&s, &sim.world).is_empty());
     }
 
     #[test]
