@@ -225,6 +225,81 @@ class EdgeCast(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             lab.fan_proof(0,[a,b],clicks)
 
+    def test_fast_fan_burst_restores_an_evicted_receipt_and_independent_source_pair(self):
+        for turn in range(4):
+            _,rows,changes,events,case = fan_evidence(turn)
+            # Six scoops before the slow audit, three still in the native
+            # history afterwards. Only one independently seen oblique scoop.
+            previous, before, after, last = rows[13], rows[14], rows[15], rows[-3]
+            previous["shoreReadTick"] = previous["tick"]+2
+            last.update(bucketReadTick=346,shoreReadTick=350)
+            frames = rows[:14]+rows[-3:]
+            def verify():
+                return lab.verify(turn,frames,changes,events,case)
+            with self.assertRaisesRegex(RuntimeError, "Missing ten"):
+                verify()
+            trace = after["compactEdgeTrace"]
+            last["fanBurst"] = dict(traces=[trace],reads=[])
+            with self.assertRaisesRegex(RuntimeError, "No independent oblique"):
+                verify()
+            pair = [dict(tick=r["tick"],bucketReadTick=r["tick"],shoreReadTick=r["tick"]+1,
+                         items=r["items"],lava=r["lava"]) for r in (before,after)]
+            last["fanBurst"]["reads"] = pair
+            proof = verify()
+            self.assertEqual(len(proof["pickupSources"]),10)
+            self.assertEqual(proof["observedOblique"], [tuple(trace["clicks"][-1]["target"])])
+            for change in (dict(shoreReadTick=288),dict(shoreReadTick=347),
+                           dict(items=before["items"]),dict(lava=before["lava"]),
+                           dict(bucketReadTick=230)):
+                last["fanBurst"]["reads"] = [pair[0],dict(pair[1],**change)]
+                with self.assertRaises(RuntimeError):
+                    verify()
+            last["fanBurst"]["reads"] = pair
+            bad = dict(trace["clicks"][-1],lavaBefore=2)
+            last["fanBurst"]["traces"].append(dict(clicks=[bad]))
+            with self.assertRaisesRegex(RuntimeError,"Conflicting"):
+                verify()
+
+    def test_fast_fan_burst_checks_each_measured_interval_and_solo_inventory(self):
+        cells = fixture(0)
+        for stop in lab.STOPS:
+            cells[lab.at(0,*stop)] = "stone"
+        for p in sorted(lab.pool(0))[:-8]:
+            del cells[p]
+        start = dict(world=lab.lab.WORLD,gamemode="survival",dimension=lab.stair.OVER,
+                     ticks=210,screen="playing",player={"health":20})
+        prior = dict(shoreReadTick=201,gate=[],phase="speedcasting",scaffold=[0]*10,lava=[0]*9)
+        done = lab.Event()
+        def control(key):
+            self.assertEqual(key, "state")
+            done.set()
+            return start
+        status = dict(active=True,creativeSeen=False,respawns=0,
+                      compactEdgeTrace=dict(clicks=[dict(kind="collectLava",confirmed=True),
+                                                     dict(kind="collectLava",confirmed=False)]))
+        with patch.object(lab.mq,"ctl",side_effect=control), patch.object(lab,"observe",return_value=cells), \
+             patch.object(lab.field,"counts",return_value={"bucket":1,"lava_bucket":1}) as counts, \
+             patch.object(lab.mq,"call",return_value=status) as call:
+            with lab.fan_window(0,prior,True,True) as burst:
+                lab.fan_trace(burst)
+                self.assertTrue(done.wait(2))
+            call.assert_called_once_with("agent.campaign_status")
+            self.assertEqual(len(burst["traces"][0]["clicks"]),1)
+            sample, = burst["reads"]
+            self.assertEqual((sample["bucketReadTick"],sample["shoreReadTick"]),(201,210))
+            self.assertEqual(len(sample["lava"]),8)
+            self.assertEqual(sample["items"],{"bucket":1,"lava_bucket":1})
+            for change in (dict(dimension=lab.stair.NETHER),dict(ticks=196),dict(player={"health":18})):
+                with patch.object(lab.mq,"ctl",return_value=dict(start,**change)):
+                    with self.assertRaisesRegex(RuntimeError,"Unsafe fan"):
+                        lab.fan_snapshots(0,201,lab.Event(),True)
+            counts.return_value = {"iron_shovel":1}
+            with self.assertRaisesRegex(RuntimeError,"shovel entered"):
+                lab.fan_snapshots(0,201,lab.Event(),True)
+            status["creativeSeen"] = True
+            with self.assertRaisesRegex(RuntimeError,"Lost active"):
+                lab.fan_trace(burst)
+
     def test_fan_reads_are_bracketed_before_and_after_both_snapshots(self):
         start = dict(world=lab.lab.WORLD,gamemode="survival",dimension=lab.stair.OVER,ticks=100)
         row = dict(tick=90)

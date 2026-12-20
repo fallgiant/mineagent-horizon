@@ -321,6 +321,27 @@ def gate(turn, scene):
     return stair.gate({p: "obsidian" for p in frame} | {p: "nether_portal" for p in aperture})
 
 
+def fan_evidence(frames):
+    # Supplemental evidence is nested between two regular audited frames.
+    # Never use these reads to prove a successful cast, gate, or crossing.
+    timeline, traces = [], []
+    for row in frames:
+        burst = row.get("fanBurst") or {}
+        if burst:
+            check(timeline and timeline[-1]["dim"] == row["dim"] == stair.OVER,
+                  "Unbracketed fan burst")
+            start = timeline[-1]["shoreReadTick"]
+            for sample in burst["reads"]:
+                check(start <= sample["tick"] == sample["bucketReadTick"]
+                      <= sample["shoreReadTick"] <= row["bucketReadTick"],
+                      "Overlapping fan observations")
+                start = sample["shoreReadTick"]
+                timeline.append(sample)
+            traces.extend(burst["traces"])
+        timeline.append(row)
+    return timeline, traces
+
+
 def fan_proof(turn, frames, clicks):
     # Six ordinary cells remain in the first two rows once the cooling
     # anchors are excluded. A tenth scoop must reach beyond the obstructions.
@@ -384,10 +405,15 @@ def irregular_receipts(turn, case, frames, lit):
     donors = pool(turn, case) - startup - {below}
     salvage = case == "salvage"
     traces = [r.get("compactEdgeTrace") or {} for r in frames]
+    if case == "fan":
+        timeline, supplemental = fan_evidence(frames)
+        traces.extend(supplemental)
     clicks = {}
     for trace in traces:
         for c in trace.get("clicks", []):
             if c.get("kind") == "collectLava" and c.get("confirmed") is True:
+                check(c["tick"] not in clicks or clicks[c["tick"]] == c,
+                      "Conflicting lava pickup receipt")
                 clicks[c["tick"]] = c
     receipts = []
     for tick, c in sorted(clicks.items()):
@@ -405,7 +431,7 @@ def irregular_receipts(turn, case, frames, lit):
         check(any(type(t.get("fanDonors")) is int and t["fanDonors"]>0 for t in traces),
               "No native oblique run")
         return dict(pickupSources=receipts, recoveredCenter=False, buriedConversion=False,
-                    **fan_proof(turn,frames,clicks))
+                    **fan_proof(turn,timeline,clicks))
     if salvage:
         check(receipts[0] == center and set(receipts[1:]) == donors
               and tuple(clicks[min(clicks)]["target"]) == center
@@ -579,6 +605,67 @@ def opening_context(turn, row, previous, result):
                 buckets={k:row["items"].get(k,0) for k in ("bucket","water_bucket","lava_bucket")})
 
 
+def fan_snapshots(turn, start, stop, no_shovel):
+    # Only the two independent control reads overlap. The final state of
+    # each pair starts the next interval, then the full audit closes it.
+    snapshots = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for _ in range(8):
+            if stop.is_set():
+                break
+            inventory = pool.submit(field.counts)
+            cells = observe(turn)
+            items = inventory.result()
+            end = mq.ctl("state")
+            check(end["world"] == lab.WORLD and end["gamemode"] == "survival"
+                  and end["dimension"] == stair.OVER and end["ticks"] >= start
+                  and end["player"]["health"] == 20 and not any(items.get(k) for k in FORBIDDEN),
+                  "Unsafe fan observation")
+            check(not no_shovel or not any(k.endswith("_shovel") and v for k,v in items.items()),
+                  "A shovel entered the hand-cut trial")
+            scene = read_scene(turn,cells,"fan")
+            if end["screen"] == "playing":
+                snapshots.append(dict(tick=start, bucketReadTick=start, shoreReadTick=end["ticks"],
+                    lava=scene["lava"], items={k:items.get(k,0) for k in ("bucket","lava_bucket")}))
+            start = end["ticks"]
+            if len(scene["lava"]) <= 8:
+                break
+    return snapshots
+
+
+@contextmanager
+def fan_window(turn, previous, enabled, no_shovel):
+    if (not enabled or previous.get("shoreReadTick") is None or previous["gate"]
+            or previous["phase"] != "speedcasting" or len(previous["scaffold"]) < 5
+            or len(previous["lava"]) <= 8):
+        yield None
+        return
+    stop = Event()
+    burst = dict(traces=[])
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(fan_snapshots,turn,previous["shoreReadTick"],stop,no_shovel)
+        try:
+            yield burst
+        finally:
+            stop.set()
+        burst["reads"] = pending.result()
+
+
+def fan_trace(burst):
+    # Keep native calls serial. Three actions can leave the history ring
+    # during a single poll, even though the independent reads saw a scoop.
+    if burst is None:
+        return
+    status = mq.call("agent.campaign_status")
+    check(status["active"] is True and status["creativeSeen"] is False and status["respawns"] == 0,
+          "Lost active fan campaign")
+    trace = status.get("compactEdgeTrace") or {}
+    clicks = [c for c in trace.get("clicks",[])
+              if c.get("kind") == "collectLava" and c.get("confirmed") is True]
+    if clicks:
+        burst["traces"].append(dict(clicks=clicks))
+
+
 def fan_observe(turn,row):
     # The campaign and input audits can take longer than two scoops. Start
     # the evidence clock after those audits, before either independent read.
@@ -651,9 +738,12 @@ def trial(proc, epoch, turn, case="standard", no_shovel=False):
     check(mq.call("agent.campaign_start", **POLICY)["active"] is True, "Campaign refused")
     try:
         while time.monotonic()-began < POLICY["seconds"]-5:
-            with cooling_window(turn,rows[-1],scale) as wet_pairs:
+            with (cooling_window(turn,rows[-1],scale) as wet_pairs,
+                  fan_window(turn,rows[-1],case=="fan" and scale>1,no_shovel) as burst):
+                fan_trace(burst)
                 time.sleep(.06 / scale)
                 row = stair.sample(proc, epoch, True)
+                fan_trace(burst)
                 stair.audit(cursors, changes)
                 if row is None:
                     continue
@@ -667,6 +757,8 @@ def trial(proc, epoch, turn, case="standard", no_shovel=False):
                     row["compactEdgeTrace"] = status.get("compactEdgeTrace")
                     result = status.get("lastResult") or {}
             if row["dim"] == stair.OVER:
+                if burst:
+                    row["fanBurst"] = burst
                 if wet_pairs:
                     row["donorWindow"] = dict(since=rows[-1]["shoreReadTick"], wetPairs=sorted(wet_pairs))
                 paired = fan_observe(turn,row) if case=="fan" else None
@@ -682,7 +774,7 @@ def trial(proc, epoch, turn, case="standard", no_shovel=False):
                     row.update(action=result.get("action"), gradeSwing=(result.get("reply") or {}).get("swing"))
                 if row["phase"] == "speedcasting":
                     check_plan(row["plan"],case,turn)
-                if (case=="grade" and (row["gradeSoil"]!=rows[-1]["gradeSoil"]
+                if (burst or case=="grade" and (row["gradeSoil"]!=rows[-1]["gradeSoil"]
                         or row.get("gradeSwing")!=rows[-1].get("gradeSwing"))
                         or any(row[k] != rows[-1][k] for k in ("water", "cooled", "gate", "lava", "scaffold", "items"))):
                     emit("shore", turn=turn, **row)
