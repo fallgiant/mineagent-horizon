@@ -763,9 +763,11 @@ impl Navigator {
                 // Look straight down, jump, place under the feet near the jump's peak.
                 let correction = p.bottom_center().sub(s.pos);
                 c.pitch = Some(90.0);
-                if s.on_ground && (correction.horizontal_length() > 0.23 || s.vel.horizontal_length() > 0.075) {
+                // Leave room for the 0.3-block half-width and a little drift.
+                // A larger offset can clip the cap beside a one-wide shaft.
+                if s.on_ground && (correction.horizontal_length() > 0.16 || s.vel.horizontal_length() > 0.075) {
                     c.sneak = true;
-                    if correction.horizontal_length() > 0.23 {
+                    if correction.horizontal_length() > 0.16 {
                         c.yaw = Some(yaw_of(correction));
                         c.forward = 1.0;
                     }

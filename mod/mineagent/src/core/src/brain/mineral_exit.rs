@@ -624,7 +624,7 @@ mod tests {
     #[test]
     fn mineral_exit_side_cap_rejects_lost_footing_stock_and_flooded_exit() {
         for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            let mut sim = capped(SIDE_CAP, 27, dx, dz);
+            let sim = capped(SIDE_CAP, 27, dx, dz);
             let mut s = sim.snapshot();
             s.integrated = true;
             let w = &sim.world;
