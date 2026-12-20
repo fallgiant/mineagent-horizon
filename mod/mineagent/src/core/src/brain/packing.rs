@@ -454,11 +454,27 @@ fn surface_margin(args: &Json, s: &Snapshot) -> bool {
 // both while quiet. Prefer a tail already backed by a full matching stack.
 // Dirt, gravel, fuel, crops and food (including emergency food) stay put.
 fn surface_tail(args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
-    if free >= 2 || s.feet().y < 48 || !surface_margin(args,s) || s.eye_in_water
+    // The normal surface margin closes as health drops. A returning
+    // miner may still have six full scaffold stacks plus two tails and
+    // no place for the first food drop. Preserve all six full stacks.
+    let hungry = free == 0 && (s.food <= 14 || s.health < 14.)
+        && s.health > args.f("retreatHealth").unwrap_or(9.).clamp(9.,20.) as f32
+        && args.b("discardSurplus") == Some(true) && solo_identity(args,s)
+        && matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+        && crate::progression::deep_meal::reserve(s) == 0
+        && full_stacks(s,"cobblestone") >= 3 && full_stacks(s,"cobbled_deepslate") >= 3;
+    if free >= 2 || s.feet().y < 48 || (!hungry && !surface_margin(args,s)) || s.eye_in_water
         || s.vehicle_id.is_some()
         || s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit))
     { return None; }
     if s.inventory_pending { return None; }
+    if hungry {
+        return (9..36).filter_map(|slot| {
+            let it = s.item(slot)?;
+            (regular(it) && it.count < 64 && matches!(it.short(), "cobblestone" | "cobbled_deepslate"))
+                .then_some((it.count,slot))
+        }).min().map(|(_,slot)|slot);
+    }
     // A surface meal can require the last two slots in succession for
     // fuel and cooked output. Unlike a loaded mine departure, this case
     // has no travel ration yet and no uphill stair to authorize a throw.
@@ -2094,6 +2110,33 @@ mod tests {
         let mut b = Brain::new("test", "epoch".into());
         assert!(b.pack_supplies(&args, &s, &GridWorld::flat()));
         assert_eq!(b.pending_inventory.pop_front(), Some(InvOp::Throw { index: 9, all: true }));
+    }
+
+    #[test]
+    fn hungry_surface_miner_preserves_six_full_stacks_and_frees_one_slot() {
+        let mut s = full();
+        s.integrated = true;
+        s.food = 10;
+        s.health = 10.68;
+        s.inventory[9..12].fill(Some(Item::new("cobblestone",64)));
+        s.inventory[12..15].fill(Some(Item::new("cobbled_deepslate",64)));
+        s.inventory[15] = Some(Item::new("cobblestone",36));
+        s.inventory[16] = Some(Item::new("cobbled_deepslate",31));
+        let args = Json::obj().with("goal","dragon").with("pinnedGather",true)
+            .with("creditsRun",true).with("freshWorld",true).with("discardSurplus",true);
+        let mut b = Brain::new("test","epoch".into());
+        let w = GridWorld::flat();
+        for flag in ["creditsRun","freshWorld","discardSurplus"] {
+            assert!(!b.pack_supplies(&args.clone().with(flag,false), &s, &w));
+        }
+        let mut short = s.clone();
+        short.inventory[14] = Some(Item::new("dirt",64));
+        assert!(!b.pack_supplies(&args,&short,&w));
+        assert!(b.pack_supplies(&args,&s,&w));
+        assert_eq!(b.pending_inventory.pop_front(), Some(InvOp::Throw{index:16,all:true}));
+        s.inventory[16] = None;
+        s.millis += 6000;
+        assert!(!b.pack_supplies(&args,&s,&w));
     }
 
     #[test]
