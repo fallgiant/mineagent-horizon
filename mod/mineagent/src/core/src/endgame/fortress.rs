@@ -12,6 +12,7 @@ pub(super) mod farm;
 #[derive(Default)]
 pub(super) struct Coverage {
     samples: std::collections::VecDeque<BlockPos>,
+    gold_lanes: std::collections::VecDeque<(BlockPos, BlockPos)>,
     last: Option<BlockPos>,
     pending: Option<(BlockPos, BlockPos, u64)>,
     probe_tick: Option<u64>,
@@ -59,6 +60,39 @@ impl Coverage {
             self.samples.pop_front();
         }
         self.samples.push_back(here);
+        // Only sample from a genuinely occupied stance, once per new
+        // coverage cell. A sighting is a bearing for leaving a spawner,
+        // never a mining pin. Gold still has to prove its own approach.
+        if s.integrated
+            && here == s.feet()
+            && s.dimension.trim_start_matches("minecraft:") == "the_nether"
+        {
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                for n in 1..=5 {
+                    let side = here.offset(n * dx, 1, n * dz);
+                    let Some(b) = w.block(side) else { break };
+                    let ore = if b.id == "nether_gold_ore" {
+                        Some(side)
+                    } else {
+                        w.block(side.down())
+                            .filter(|q| q.id == "nether_gold_ore")
+                            .map(|_| side.down())
+                    };
+                    if let Some(ore) = ore
+                        && sight(w, s.eye(), ore.center(), Some(ore))
+                    {
+                        if self.gold_lanes.len() == 8 {
+                            self.gold_lanes.pop_front();
+                        }
+                        self.gold_lanes.push_back((here, ore));
+                        return;
+                    }
+                    if !b.passable() || b.fluid != Fluid::None {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     // This is a ranking cost only. A blind alley must still permit

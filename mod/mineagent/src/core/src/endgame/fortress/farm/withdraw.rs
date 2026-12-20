@@ -34,30 +34,58 @@ fn lane(w: &dyn BlockView, p: BlockPos) -> bool {
 // Plan only over already loaded dry level floor. Penalize exposed exits
 // and prefer bends screened from the possible spawn volume. The screen is
 // a ranking hint only, never license for a meal, mining or a live fight.
-fn search(s: &Snapshot, w: &dyn BlockView, cage: BlockPos) -> Option<VecDeque<BlockPos>> {
+fn search(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    cage: BlockPos,
+    portal: Option<BlockPos>,
+    lanes: &VecDeque<(BlockPos, BlockPos)>,
+) -> Option<VecDeque<BlockPos>> {
+    // Only use still-loaded, previously seen ore as a routing hint.
+    // A spent or obstructed lane must not indefinitely pull us back.
+    let trade: Vec<_> = lanes
+        .iter()
+        .filter_map(|&(at, ore)| {
+            (at.y == s.feet().y
+                && at.dist_sqr(cage) <= 40 * 40
+                && at.bottom_center().distance(cage.center()) >= 17.
+                && w.block(ore).is_some_and(|b| b.id == "nether_gold_ore")
+                && lane(w, at)
+                && sight(
+                    w,
+                    at.bottom_center().add(Vec3::new(0., 1.62, 0.)),
+                    ore.center(),
+                    Some(ore),
+                ))
+            .then_some(at)
+        })
+        .collect();
     let origin = s.feet();
     let mut seen = BTreeMap::from([(origin, origin)]);
     let mut queue = VecDeque::from([(origin, 0)]);
     let mut best = None;
-    let mut exits = 0;
     while let Some((p, n)) = queue.pop_front() {
+        // All penalties are nonnegative, so BFS cannot improve on this.
+        if best.is_some_and(|(score, _)| n >= score) {
+            break;
+        }
         let at = p.bottom_center();
         if at.distance(cage.center()) >= 17. && open_turn(s, w, p) && !exposed(s, p) {
             let eye = at.add(Vec3::new(0., 1.62, 0.));
             let hidden = [1.2, 3.0]
                 .into_iter()
                 .all(|dy| !sight(w, cage.center().add(Vec3::new(0., dy, 0.)), eye, None));
-            let score = n + if hidden { 0 } else { 15 };
+            // A short but barren cul-de-sac beside the home gate can
+            // strand the next survey. Keep it as an emergency fallback.
+            let gate = portal.is_some_and(|q| q.dist_sqr(p) <= 12 * 12);
+            let away = !trade.is_empty() && !trade.iter().any(|q| q.dist_sqr(p) <= 10 * 10);
+            let score = n + 15 * i32::from(!hidden) + 20 * i32::from(gate) + 18 * i32::from(away);
             if best.is_none_or(|(old, _)| score < old) {
                 best = Some((score, p));
             }
-            exits += 1;
-            if hidden || exits >= 24 {
-                break;
-            }
             continue;
         }
-        if n >= 28 {
+        if n >= 36 {
             continue;
         }
         for (x, z) in SIDES {
@@ -84,6 +112,29 @@ fn search(s: &Snapshot, w: &dyn BlockView, cage: BlockPos) -> Option<VecDeque<Bl
 }
 
 impl Endgame {
+    // The pearl survey consumes the previous hunt even during recovery.
+    // Keep evidence of the spawner before eating, without issuing inputs.
+    pub(super) fn remember_rod(&mut self, s: &Snapshot, w: &dyn BlockView) {
+        // The first shot may have been taken from outside the cage sight
+        // radius. Verify a visible spawner again near the observed pickup.
+        if s.integrated
+            && s.in_world
+            && !s.dead
+            && !s.creative
+            && s.dimension.trim_start_matches("minecraft:") == "the_nether"
+            && self.blaze_farm.is_none()
+            && let Some(h) = self.hunt.as_ref()
+            && h.kind == "blaze"
+            && h.dimension == s.dimension
+            && s.count("blaze_rod") > h.stock
+            && s.tick.checked_sub(h.seen).is_some_and(|dt| dt <= 180)
+            && h.at.distance_sqr(s.pos) < 64.
+        {
+            self.blaze_farm = Farm::scan(s, w, h.at.block(), &h.uuid, true, h.seen)
+                .or_else(|| Farm::scan(s, w, s.feet(), &h.uuid, true, h.seen));
+        }
+    }
+
     pub(super) fn leave_cage(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
         if s.dimension.trim_start_matches("minecraft:") != "the_nether"
             || s.hurt_time != 0
@@ -113,18 +164,6 @@ impl Endgame {
         {
             return None;
         }
-        // The first shot may have been taken from outside the cage sight
-        // radius. Verify a visible spawner again near the observed pickup.
-        if self.blaze_farm.is_none()
-            && let Some(h) = self.hunt.as_ref()
-            && h.kind == "blaze"
-            && h.dimension == s.dimension
-            && s.count("blaze_rod") > h.stock
-            && s.tick.checked_sub(h.seen).is_some_and(|dt| dt <= 180)
-            && h.at.distance_sqr(s.pos) < 64.
-        {
-            self.blaze_farm = Farm::scan(s, w, h.at.block(), &h.uuid, true, h.seen);
-        }
         let farm = self.blaze_farm.as_mut()?;
         let cage = farm.cage;
         let exit = &mut farm.withdrawal;
@@ -146,7 +185,13 @@ impl Endgame {
             exit.next = s.tick + 40;
             exit.until = s.tick + 320;
             exit.path.clear();
-            exit.path = search(s, w, cage)?;
+            exit.path = search(
+                s,
+                w,
+                cage,
+                self.return_portal,
+                &self.nether_coverage.gold_lanes,
+            )?;
         }
         // Never send a distant destination that lets a new A* run take a
         // diagonal shortcut past the lava lip. Revalidate each straight leg.
@@ -280,6 +325,80 @@ mod tests {
             );
             assert!(policy.defend_deck(&s, &w).is_none());
         }
+    }
+
+    #[test]
+    fn healing_after_a_ranged_pickup_preserves_the_cage_before_scouting() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (mut p, mut s, w, cage) = fixture(dx, dz);
+            let origin = s.feet();
+            let cell = |x, z| origin.offset(dx * z + dz * x, 0, dz * z - dx * x);
+            p.return_portal = Some(cell(1, -19));
+            s.pos = cell(-4, 0).bottom_center();
+            s.health = 4.4;
+            s.tick = 100;
+            s.food = 17;
+            s.using_item = true;
+            p.blaze_farm = None;
+            p.hunt = Some(Hunt {
+                dimension: s.dimension.clone(),
+                kind: "blaze",
+                uuid: "last".into(),
+                seen: 90,
+                at: s.pos,
+                stock: 0,
+                old_drops: vec![],
+                pickup_attempts: 1,
+                confirmed_death: true,
+            });
+            assert!(p.defend_deck(&s, &w).is_none());
+            assert_eq!(p.hunted_spawner(&w), Some(cage));
+            p.hunt = None;
+            s.using_item = false;
+            s.tick += 80;
+            s.health = 8.37;
+            assert!(p.defend_deck(&s, &w).is_none(), "no regeneration reserve");
+            s.food = 20;
+            s.hurt_time = 3;
+            assert!(p.defend_deck(&s, &w).is_none());
+            s.hurt_time = 0;
+            p.next_deck_defense = s.tick + 200;
+            let step = p
+                .defend_deck(&s, &w)
+                .expect("quiet retreat during regeneration");
+            assert_eq!(step.0, "baritone.goto");
+            let path = &p.blaze_farm.as_ref().unwrap().withdrawal.path;
+            let to = *path.back().unwrap();
+            assert!(to.x * dx + to.z * dz >= 16, "wrong side {to:?}");
+            assert!(path.iter().all(|&q| lane(&w, q)));
+        }
+    }
+
+    #[test]
+    fn a_walked_gold_lane_beats_a_shorter_screened_dead_end_until_spent() {
+        let (mut p, mut s, mut w, cage) = fixture(0, 1);
+        let origin = s.feet();
+        // Both exits are screened, with a shorter route through the west gap.
+        for x in -3..=3 {
+            for y in 0..6 {
+                w.set(origin.offset(x, y, -8), "basalt");
+            }
+        }
+        s.pos = origin.offset(0, 0, 19).bottom_center();
+        p.nether_coverage.record(&s, &w);
+        let lanes = &p.nether_coverage.gold_lanes;
+        assert_eq!(lanes.len(), 1);
+        s.pos = origin.offset(-4, 0, 0).bottom_center();
+        let best = |w: &GridWorld| *search(&s, w, cage, None, lanes).unwrap().back().unwrap();
+        assert!(best(&w).z >= 16);
+        let (_, ore) = lanes[0];
+        w.set(ore, "air");
+        assert!(best(&w).z < 0, "do not pursue stale ore");
+        w.set(ore, "nether_gold_ore");
+        for x in 4..8 {
+            w.set(origin.offset(x, -1, 6), "lava");
+        }
+        assert!(best(&w).z < 0, "never cross a lost approach");
     }
 
     #[test]

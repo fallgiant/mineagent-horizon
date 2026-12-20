@@ -125,19 +125,25 @@ impl Endgame {
     // approach. Clear a single exposed attacker before scouting away.
     // Never initiate a new fortress search or follow one over a trench.
     pub(in crate::endgame) fn defend_deck(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
-        if s.tick < self.next_deck_defense || !s.integrated || !s.in_world || s.dead || s.creative
+        self.remember_rod(s, w);
+        if !s.integrated || !s.in_world || s.dead || s.creative
             || !s.on_ground || s.in_lava || s.in_water || s.on_fire || s.using_item
-            || s.health < 15. || s.food < 16 || s.screen_open || s.menu.is_some()
+            || !s.health.is_finite() || s.food < 16 || s.screen_open || s.menu.is_some()
             || s.count("blaze_rod") + s.count("blaze_powder") == 0
             || !s.offhand().is_some_and(|it| it.short() == "shield") || s.offhand_cooldown
             || s.players.iter().any(|(id,_)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
             || s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
             || self.hunt.as_ref().is_some_and(|h| h.kind == "enderman")
         { return None; }
-        if let Some(step) = self.leave_cage(s, w) {
+        // A recovering player can already scout at eight health. Use that
+        // window for a verified quiet retreat instead of a random survey
+        // toward the entry gate. Combat still requires its full reserve.
+        if (s.health >= 15. || (s.health >= 8. && s.food >= 18))
+            && let Some(step) = self.leave_cage(s, w)
+        {
             return Some(step);
         }
-        if !deck(w, s.feet()) { return None; }
+        if s.tick < self.next_deck_defense || s.health < 15. || !deck(w, s.feet()) { return None; }
         let mut hostiles = s.entities.iter().filter(|e| e.alive && (e.hostile || e.targeting_me)
             && e.pos.distance_sqr(s.pos) <= 12. * 12.);
         let e = hostiles.next()?;
