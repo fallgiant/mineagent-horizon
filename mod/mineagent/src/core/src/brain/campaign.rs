@@ -3467,6 +3467,16 @@ impl Brain {
                     c.next=s.millis;
                     return;
                 }
+                let banks=c.boat.stranded_banks(s);
+                if !banks.is_empty() && !buried(w,origin)
+                    && let Some(to)=banks.into_iter().find_map(|bank| c.island.forage_exit(s,w,stage,bank))
+                {
+                    c.phase="island_departure";
+                    c.last.set("strategy","forage_swim");
+                    c.last.set("destination",to.arr());
+                    c.next=s.millis;
+                    return;
+                }
             }
         }
         let seek_lake = next.b("seekLake") == Some(true) && next.s("kind") == Some("scout")

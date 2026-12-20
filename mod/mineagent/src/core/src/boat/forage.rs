@@ -7,6 +7,8 @@ use std::collections::VecDeque;
 pub(super) struct Coast {
     goal: Option<(BlockPos, BlockPos, u64)>,
     next_probe: u64,
+    retried_from: Option<BlockPos>,
+    swim: Option<(BlockPos, Vec<BlockPos>, u64)>,
 }
 
 fn recent(history: &VecDeque<(BlockPos, u64)>, p: BlockPos, tick: u64) -> bool {
@@ -117,6 +119,68 @@ fn green_bank(s: &Snapshot, w: &dyn BlockView, dir: Vec3, span: i32) -> Option<B
 }
 
 impl Boat {
+    // Consume only a bank just sighted from these feet. The island controller
+    // must independently prove every swimming edge and the landing.
+    pub(crate) fn stranded_banks(&mut self, s: &Snapshot) -> Vec<BlockPos> {
+        match self.food_coast.swim.take() {
+            Some((from, banks, tick))
+                if from == s.feet() && tick == s.tick && self.refusals >= 3 =>
+            {
+                banks
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    // An island can be smaller than the 32-block supply reset radius. Retry
+    // once at a different workshop site, without replenishing the logging,
+    // walking or total preparation budgets. A green pixel isn't a launch.
+    fn retry_funded_hull(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        goals: &[BlockPos],
+    ) -> Option<BlockPos> {
+        let base = self.supply_base?;
+        if goals.is_empty()
+            || self.food_coast.retried_from == Some(base)
+            || s.feet().dist_sqr(base) < 25
+            || self.preparation >= self.preparation_limit()
+            || self.shore_walks >= 2
+            || supply_count(s, "crafting_table") == 0
+            || !prepare(s, w, false).is_some_and(|(tool, a)| {
+                tool == "crafting.craft"
+                    && a.s("item")
+                        .is_some_and(|id| hull(id.trim_start_matches("minecraft:")))
+            })
+            || workshop::station_site(s, w, &[]).is_none()
+        {
+            return None;
+        }
+        for &p in goals {
+            let target = p.bottom_center();
+            if target.sub(s.pos).horizontal_length() < 36. {
+                continue;
+            }
+            let Some(bank) = self.coast(s, w, target) else {
+                continue;
+            };
+            let at = if bank == s.feet() {
+                s.pos
+            } else {
+                bank.bottom_center()
+            };
+            if !hazard(s, at) && bank_launch(w, at, target).is_some_and(|hit| unoccupied(s, hit)) {
+                self.food_coast.retried_from = Some(base);
+                self.coast = Some((bank, target, s.tick.saturating_add(1200)));
+                self.refusals = 2;
+                self.outcome = "forage_recovery";
+                return Some(p);
+            }
+        }
+        None
+    }
+
     pub(crate) fn forage_target(
         &mut self,
         s: &Snapshot,
@@ -124,7 +188,11 @@ impl Boat {
         history: &VecDeque<(BlockPos, u64)>,
         gather: bool,
     ) -> Option<Vec3> {
+        self.food_coast.swim = None;
         if self.active()
+            || s.vehicle_id.is_some()
+            || s.gliding
+            || !s.pos.is_finite()
             || !s.integrated
             || s.creative
             || !s.in_world
@@ -188,9 +256,22 @@ impl Boat {
             }
         }
         goals.sort_by_key(|p| p.dist_sqr(s.feet()));
-        let p = goals
-            .into_iter()
-            .find(|p| self.wants(s, w, p.bottom_center()))?;
+        let p = if !supplied
+            && self.refusals >= 3
+            && self.outcome == "supply_unavailable"
+            && !self.new_area(s)
+        {
+            if let Some(p) = self.retry_funded_hull(s, w, &goals) {
+                p
+            } else {
+                self.food_coast.swim = (!goals.is_empty()).then_some((s.feet(), goals, s.tick));
+                return None;
+            }
+        } else {
+            goals
+                .into_iter()
+                .find(|p| self.wants(s, w, p.bottom_center()))?
+        };
         self.food_coast.goal = Some((s.feet(), p, s.tick.saturating_add(900)));
         Some(p.bottom_center())
     }
@@ -232,6 +313,81 @@ mod tests {
         w.set(p.offset(dx, -1, dz), "grass_block");
         (s, w, p)
     }
+    fn funded(s: &mut Snapshot) -> Boat {
+        s.inventory = vec![
+            Some(Item::new("mangrove_planks", 5)),
+            Some(Item::new("crafting_table", 1)),
+            Some(Item::new("mangrove_log", 3)),
+        ];
+        s.recipes = vec![crate::snapshot::RecipeInfo {
+            id: "minecraft:mangrove_boat".into(),
+            result: "minecraft:mangrove_boat".into(),
+            result_count: 1,
+            width: 3,
+            height: 2,
+            ingredients: vec![vec!["minecraft:mangrove_planks".into()]; 5],
+        }]
+        .into();
+        Boat {
+            supply_base: Some(s.feet().offset(-7, 0, 4)),
+            preparation: 2,
+            refusals: 3,
+            outcome: "supply_unavailable",
+            ..Boat::default()
+        }
+    }
+
+    #[test]
+    fn stranded_hull_retries_once_on_a_proven_bank_with_existing_supplies() {
+        for (x, z) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            let (mut s, w, p) = channel(48, x, z);
+            let mut b = funded(&mut s);
+            let h = VecDeque::new();
+            assert!(!b.wants(&s, &w, p.bottom_center()));
+            let target = b.forage_target(&s, &w, &h, false).unwrap();
+            assert_eq!(target, p.bottom_center());
+            assert_eq!(b.forage_target(&s, &w, &h, false), Some(target));
+            assert!(b.start(&s, &w, target, false, false).is_none());
+            let (tool, args) = b.start(&s, &w, target, false, true).unwrap();
+            assert_eq!(tool, "crafting.craft");
+            assert_eq!(args.s("item"), Some("minecraft:mangrove_boat"));
+            assert_eq!((b.preparation, b.gathered, b.shore_walks), (3, 0, 0));
+            for _ in 0..3 {
+                b.refuse(&s, 30);
+            }
+            s.tick += 60;
+            assert!(b.forage_target(&s, &w, &h, true).is_none());
+            assert_eq!(b.stranded_banks(&s), vec![p]);
+            assert!(b.stranded_banks(&s).is_empty());
+        }
+    }
+
+    #[test]
+    fn stranded_retry_requires_new_site_budget_recipe_and_current_sighting() {
+        let (mut s, w, p) = channel(48, 0, 1);
+        let h = VecDeque::new();
+        for case in 0..5 {
+            let mut b = funded(&mut s);
+            match case {
+                0 => b.supply_base = Some(s.feet()),
+                1 => b.preparation = b.preparation_limit(),
+                2 => s.recipes = Vec::new().into(),
+                3 => b.retry_after = s.tick + 1,
+                _ => s.entities.push(EntityInfo {
+                    alive: true,
+                    hostile: true,
+                    pos: p.center(),
+                    ..Default::default()
+                }),
+            }
+            assert!(b.forage_target(&s, &w, &h, false).is_none());
+            assert_eq!(b.refusals, 3);
+            assert_eq!(b.food_coast.swim.is_some(), case < 3);
+            s.tick += 1;
+            assert!(b.stranded_banks(&s).is_empty());
+        }
+    }
+
     #[test]
     fn observed_food_coast_hands_off_to_normal_boat_launch() {
         for (dx, dz) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {

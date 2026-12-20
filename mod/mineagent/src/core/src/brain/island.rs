@@ -320,6 +320,101 @@ impl Island {
         Some(target)
     }
 
+    // The boat scout saw this meadow on this tick but exhausted its local
+    // supply attempts. Check a complete reversible lane to the beach before
+    // committing equipment to the water. Never extend into unknown chunks.
+    pub(super) fn forage_exit(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        stage: &Json,
+        meadow: BlockPos,
+    ) -> Option<BlockPos> {
+        self.ready(s, w, stage)?;
+        let f = s.feet();
+        if f.dist_sqr(meadow) > 64 * 64
+            || !w
+                .block(meadow.down())
+                .is_some_and(|b| b.id == "grass_block")
+            || !shore::landing(s, w, meadow)
+            || unsafe_near(s, meadow)
+        {
+            return None;
+        }
+        let (dx, dz) = (meadow.x - f.x, meadow.z - f.z);
+        let steps = dx.abs().max(dz.abs());
+        let heading = (((dz as f64).atan2(dx as f64) / std::f64::consts::FRAC_PI_4).round() as i32)
+            .rem_euclid(8) as usize;
+        if self
+            .failed
+            .iter()
+            .any(|&(p, h)| h == heading && p.dist_sqr(f) < 32 * 32)
+        {
+            return None;
+        }
+        let mut path = Vec::new();
+        let mut wet = 0;
+        let mut at = f;
+        let mut lip = None;
+        for i in 1..=steps {
+            let offset = |d: i32| (d as f64 * i as f64 / steps as f64).round() as i32;
+            let mut q = BlockPos::new(f.x + offset(dx), at.y, f.z + offset(dz));
+            if !edge(s, w, at, q) {
+                // One dry tread down to the water, or up past the landing.
+                if wet == 0 && at.y == f.y && edge(s, w, at, q.down()) {
+                    q = q.down();
+                } else if lip.is_some() && edge(s, w, at, q.up()) {
+                    q = q.up();
+                } else {
+                    return None;
+                }
+            }
+            if water(w, q) {
+                if lip.is_some() {
+                    return None;
+                }
+                wet += 1;
+            } else if wet == 0 {
+                if i > 4 {
+                    return None;
+                }
+            } else if lip.is_none() {
+                if wet < 6 {
+                    return None;
+                }
+                lip = Some(q);
+            }
+            if lip.is_none() || lip == Some(q) {
+                path.push(q);
+            }
+            at = q;
+        }
+        let end = lip?;
+        if at != meadow
+            || !HEADINGS.iter().any(|&(x, z)| {
+                x * dx + z * dz > 0
+                    && (1..=2).all(|n| {
+                        let q = meadow.offset(x * n, 0, z * n);
+                        shore::landing(s, w, q) && edge(s, w, q.offset(-x, 0, -z), q)
+                    })
+            })
+        {
+            return None;
+        }
+        let to = self.depart(
+            s,
+            Ray {
+                path,
+                dry: true,
+                score: 0,
+                heading,
+            },
+        )?;
+        debug_assert_eq!(end, to);
+        self.status = "supply_crossing";
+        Some(to)
+    }
+
     pub(super) fn start(
         &mut self,
         s: &Snapshot,
@@ -546,6 +641,57 @@ mod tests {
         s.in_water = true;
         s.on_ground = false;
         s.pos = pos.bottom_center().add(Vec3::new(0., -0.85, 0.));
+    }
+
+    #[test]
+    fn stranded_forage_requires_a_checked_swim_and_recalls_on_changed_landing() {
+        for h in 0..8 {
+            let (mut s, mut w, stage, _) = coast(h, 40);
+            s.inventory[0] = Some(Item::new("iron_pickaxe", 1));
+            let (x, z) = HEADINGS[h];
+            let f = s.feet();
+            let end = f.offset(41 * x, 0, 41 * z);
+            let mut island = Island::default();
+            assert_eq!(island.forage_exit(&s, &w, &stage, end), Some(end));
+            assert!(island.landed);
+            assert_eq!(island.route.len(), 42);
+            swim_to(&mut s, f.offset(x, 0, z));
+            assert!(island.tick(&s, &w).unwrap().jump);
+            w.set(end.down(), "magma_block");
+            swim_to(&mut s, f.offset(2 * x, 0, 2 * z));
+            assert!(island.tick(&s, &w).unwrap().jump);
+            assert!(island.returning);
+            assert_eq!(island.route.last(), Some(&f));
+        }
+    }
+
+    #[test]
+    fn stranded_forage_rejects_blind_or_unpermitted_routes() {
+        let (mut s, mut w, stage, _) = coast(0, 48);
+        let f = s.feet();
+        let end = f.offset(49, 0, 0);
+        let probe = |s: &Snapshot, w: &GridWorld, stage: &Json| {
+            Island::default().forage_exit(s, w, stage, end)
+        };
+        assert_eq!(
+            probe(&s, &w, &stage.clone().with("allowWater", false)),
+            None
+        );
+        w.set(f.offset(17, 0, 0), "stone");
+        assert_eq!(probe(&s, &w, &stage), None);
+        w.set(f.offset(17, 0, 0), "air");
+        w.set(f.offset(27, -1, 0), "bubble_column");
+        assert_eq!(probe(&s, &w, &stage), None);
+        w.set(f.offset(27, -1, 0), "water");
+        s.entities.push(EntityInfo {
+            alive: true,
+            kind: "minecraft:guardian".into(),
+            pos: f.offset(27, 0, 0).center(),
+            ..Default::default()
+        });
+        assert_eq!(probe(&s, &w, &stage), None);
+        s.entities.clear();
+        assert_eq!(probe(&s, &w, &stage), Some(end));
     }
 
     #[test]
