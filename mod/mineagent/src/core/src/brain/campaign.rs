@@ -1361,8 +1361,7 @@ impl Brain {
                 || if c.last.s("strategy") == Some("basalt_crossing") {
                     self.nav.moves.get(self.nav.index).is_some_and(|m| !c.sea.valid(s,w,m))
                 } else if c.last.s("strategy") == Some("leave_aquifer_lip") {
-                    self.nav.moves.iter().skip(self.nav.index).take(3)
-                        .any(|m| !mineral_exit::retain_aquifer(s,w,m))
+                    !mineral_exit::retain_route(s,w,&self.nav.moves,self.nav.index,self.extra.settings.max_fall>=1)
                 } else if c.last.b("mineralExit") == Some(true) {
                     self.nav.moves.get(self.nav.index).is_some_and(|m| !mineral_exit::retain(s,w,m))
                 } else if c.last.b("duneReturn")==Some(true) {
@@ -4021,7 +4020,7 @@ impl Brain {
                     || seek_bank && origin.y < 48)
                 && stage.s("goal")==Some("credits") && stage.b("explore")!=Some(false)
                 && c.stationary_surveys % 8 == 1
-                && let Some(moves)=mineral_exit::bypass(s,w)
+                && let Some(moves)=mineral_exit::bypass(s,w,self.extra.settings.max_fall>=1)
                 && let Some(last)=moves.last()
             {
                 goal = Goal::Block(last.to);

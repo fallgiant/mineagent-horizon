@@ -185,8 +185,14 @@ pub(super) fn aquifer_exit(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>>
 
 // A flooded cave can cap an entire straight gallery. Only after the
 // ordinary return cuts fail, look for a level dogleg ending in TWO rises.
-// Never plan a descent, bank on an unseen exit, or reuse a cut as support.
-pub(super) fn bypass(s: &Snapshot, world: &dyn BlockView) -> Option<Vec<Move>> {
+// At a blind stair head the only dry footing may be the previous tread.
+// A single, already open step back is eligible only when reversible. Every
+// branch must rise above its origin and preserve the original floor.
+pub(super) fn bypass(
+    s: &Snapshot,
+    world: &dyn BlockView,
+    allow_reverse: bool,
+) -> Option<Vec<Move>> {
     use std::{
         cell::RefCell,
         collections::{HashMap, HashSet, VecDeque},
@@ -250,6 +256,17 @@ pub(super) fn bypass(s: &Snapshot, world: &dyn BlockView) -> Option<Vec<Move>> {
     ctx.max_fall = 0;
     let mut seen = HashSet::from([start]);
     let mut queue = VecDeque::from([(start, Vec::<Move>::new())]);
+    if allow_reverse {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let low = start.offset(dx, -1, dz);
+            if let Some(down) = return_path::dry_step(s, w, start, low, MoveKind::Descend)
+                && retain_aquifer(s, w, &down)
+            {
+                seen.insert(low);
+                queue.push_back((low, vec![down]));
+            }
+        }
+    }
     let mut moves = vec![];
     let mut next = vec![];
     for _ in 0..128 {
@@ -258,6 +275,7 @@ pub(super) fn bypass(s: &Snapshot, world: &dyn BlockView) -> Option<Vec<Move>> {
         for m in moves.drain(..) {
             if m.kind == MoveKind::Traverse
                 && route.len() < 12
+                && m.to != start.down()
                 && !seen.contains(&m.to)
                 && retain_aquifer(s, w, &m)
             {
@@ -272,8 +290,11 @@ pub(super) fn bypass(s: &Snapshot, world: &dyn BlockView) -> Option<Vec<Move>> {
                     let mut proof = route.clone();
                     proof.extend([m.clone(), last]);
                     if proof.iter().map(|m| m.breaks.len()).sum::<usize>() + 6 > wear as usize
-                        || proof.iter().any(|step| {
-                            proof.iter().any(|cut| cut.breaks.contains(&step.to.down()))
+                        || proof.iter().any(|cut| {
+                            cut.breaks.contains(&start.down())
+                                || proof
+                                    .iter()
+                                    .any(|step| cut.breaks.contains(&step.to.down()))
                         })
                     {
                         continue;
@@ -284,6 +305,29 @@ pub(super) fn bypass(s: &Snapshot, world: &dyn BlockView) -> Option<Vec<Move>> {
         }
     }
     None
+}
+
+// A flooded last rise invalidates an initial step down even if the first
+// three moves are still safe. Once on the lower tread, continue to check
+// the remaining dry corridor and both exits, never an alternate cut.
+pub(super) fn retain_route(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    moves: &[Move],
+    index: usize,
+    allow_reverse: bool,
+) -> bool {
+    if moves.first().is_some_and(|m| m.kind == MoveKind::Descend) {
+        allow_reverse
+            && moves.len() <= 14
+            && moves.iter().skip(index).all(|m| retain_aquifer(s, w, m))
+    } else {
+        moves
+            .iter()
+            .skip(index)
+            .take(3)
+            .all(|m| retain_aquifer(s, w, m))
+    }
 }
 
 pub(super) fn retain_aquifer(s: &Snapshot, w: &dyn BlockView, m: &Move) -> bool {
@@ -339,6 +383,176 @@ pub(super) fn retain_aquifer(s: &Snapshot, w: &dyn BlockView, m: &Move) -> bool 
 mod tests {
     use super::*;
     use crate::sim::{GridWorld, Sim};
+    // Translated 9x9 layers from the two stranded obsidian surveys. The
+    // offset window preserves the previous open tread and the cap to its
+    // left. No terrain beyond the window provides support.
+    const G7: [&str; 7] = [
+        "######### ########~ .#######~ .#######l .#######~ .###..##~ .###.##~~ .##~##~~~ .###~~~~~",
+        "##~~~~~~~ #######~~ #######~~ ########l #####.##~ ####..#~~ .#####~~~ .##~~~~~~ .##~~~~~~",
+        "##~~~~~~~ ###iiii~~ #####i#~~ ########~ #####..#~ #####.#~~ ######~~~ ###~~~~~~ ###~~~~~~",
+        "#i~~~~~~~ ##iiiii~~ ###iiii~~ #######~~ #####..#~ #######~~ ##~###~~~ ##~~~~~~~ ##~~~~~~~",
+        "i~~~~~~~~ #~iiii~~~ #~#iiii~~ #~###ii~~ #######~~ #######~~ ##~~##~~~ ##~~~~~~~ ##~~~~~~~",
+        "i~~~~~~~~ #~~iii~~~ #~#iiii~~ #~##iii~~ #~##~~~~~ I~~~~~~~~ I~~~~~~~~ #~~~~~~~~ ##l~~~~~~",
+        "~~~~~~~~~ ~~~iii~~~ #~#iiii~~ #~##~~i~~ #~#~~~l~~ #~~~~~~~~ #~~~~~~~~ #~~~~~~~~ #~~~~~~~~",
+    ];
+    const G5: [&str; 7] = [
+        "ddddddddd ddddddddd ddddddddd ddddddddd ddddddddd dd...dddd ddLdddddd ddLdddddd ddddddddd",
+        "ddddddddd ddddddddd ddddddddd ddddddddd ddddd.ddd ddd...ddd dLddddddd dLddddddd ddddddddd",
+        "ddddddddd ddddddddd ddddddddd ddddddddd ddddd..dd dddd..ddd ddddddddd ddddddddd ddddddddd",
+        "ddddddddd ddddddddd ddddddddg dddddddgg ddddd..dg dddddddgg dddddddgg ddddddddg ddddddddd",
+        "ddddddddd dddddddgg ddddddggg ddddddggg dddddddgg ddddggggg ddddggggg ddddgddgg ddddddddd",
+        "ddddGdddd ddddGddgg ddddddggg ddddddggg ddddddggg dddgggggg dddgggggg dddgggggg ddddddddd",
+        "dddddGddd dddddGddg dddddddgg dddddddgg dddddddgg dddgggggg dddgggggg dddgggggg ddddddddd",
+    ];
+
+    fn capped(layers: [&str; 7], base: i32, dx: i32, dz: i32) -> Sim {
+        let mut w = GridWorld::flat();
+        w.ground = -64;
+        for (h, slice) in layers.iter().enumerate() {
+            for (row, line) in slice.split_whitespace().enumerate() {
+                for (col, cell) in line.bytes().enumerate() {
+                    let (x, z) = (col as i32 - 6, row as i32 - 4);
+                    let id = match cell {
+                        b'.' => continue,
+                        b'~' => "water",
+                        b'#' => "stone",
+                        b'd' => "deepslate",
+                        b'i' => "diorite",
+                        b'g' => "gravel",
+                        b'I' => "iron_ore",
+                        b'L' => "deepslate_lapis_ore",
+                        b'G' => "deepslate_gold_ore",
+                        b'l' => "glow_lichen[waterlogged=true]",
+                        _ => unreachable!(),
+                    };
+                    w.set(
+                        BlockPos::new(x * dx - z * dz, base + h as i32 - 2, z * dx + x * dz),
+                        id,
+                    );
+                }
+            }
+        }
+        let mut sim = Sim::new(w, crate::geom::Vec3::new(0.5, base as f64, 0.5));
+        sim.give(2, "diamond_pickaxe", 1);
+        sim.selected = 2;
+        sim
+    }
+
+    #[test]
+    fn mineral_exit_reverses_one_open_tread_then_turns_out_of_capped_scouts() {
+        for (layers, base) in [(G7, 25), (G5, -39)] {
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let mut sim = capped(layers, base, dx, dz);
+                let mut s = sim.snapshot();
+                s.integrated = true;
+                let f = s.feet();
+                let w = &mut sim.world;
+                assert!(bypass(&s, w, false).is_none());
+                let moves =
+                    bypass(&s, w, true).unwrap_or_else(|| panic!("base {base} dir {dx}/{dz}"));
+                assert_eq!(moves[0].kind, MoveKind::Descend);
+                assert_eq!(moves[0].to, f.offset(-dx, -1, -dz));
+                assert!(moves[0].breaks.is_empty());
+                assert_eq!(moves.last().unwrap().to.y, base + 1);
+                assert!(
+                    moves
+                        .iter()
+                        .skip(1)
+                        .all(|m| m.kind != MoveKind::Descend && !m.breaks.contains(&f.down()))
+                );
+                assert_eq!(
+                    moves.iter().filter(|m| m.kind == MoveKind::Ascend).count(),
+                    2
+                );
+                if base < 0 {
+                    assert!(moves.iter().any(|m| m.kind == MoveKind::Traverse));
+                }
+                assert!(!retain_route(&s, w, &moves, 0, false));
+                for (p, id) in [
+                    (moves[0].to.down(), "air"),
+                    (moves[0].to, "water"),
+                    (moves.last().unwrap().to.up(), "lava"),
+                ] {
+                    let mut bad = w.clone();
+                    bad.set(p, id);
+                    assert!(!retain_route(&s, &bad, &moves, 0, true));
+                }
+                for (i, m) in moves.iter().enumerate() {
+                    assert!(retain_route(&s, w, &moves, i, true));
+                    for &p in &m.breaks {
+                        w.set(p, "air");
+                        assert!(retain_route(&s, w, &moves, i, true));
+                    }
+                    s.pos = m.to.bottom_center();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mineral_exit_campaign_preserves_scout_permissions_and_pins_the_recovery() {
+        use super::super::{Brain, Json};
+        for (layers, base) in [(G7, 25), (G5, -39)] {
+            for (dig, fall) in [(true, 1), (true, 0), (false, 1)] {
+                let mut sim = capped(layers, base, 1, 0);
+                let mut s = sim.snapshot();
+                s.integrated = true;
+                let mut b = Brain::new("qa", "session".into());
+                b.extra.settings.max_fall = fall;
+                let stage = Json::obj()
+                    .with("goal", "credits")
+                    .with("freshWorld", true)
+                    .with("allowBreak", dig);
+                let result = b.call("agent.campaign_start", &stage, &s, &sim.world);
+                assert_eq!(result.b("active"), Some(true));
+                let mut c = b.campaign.take().unwrap();
+                c.last_survey = Some(s.feet());
+                c.last = Json::obj();
+                let hint = Json::obj()
+                    .with("kind", "scout")
+                    .with("lookFor", vec!["obsidian", "lava"])
+                    .with("nearbyMatches", 0);
+                b.scout(&mut c, &s, &sim.world, &stage, &hint);
+                if dig && fall == 1 {
+                    assert_eq!(
+                        c.last.s("strategy"),
+                        Some("leave_aquifer_lip"),
+                        "base {base} {}",
+                        c.last
+                    );
+                    assert!(
+                        b.nav.segment_complete
+                            && b.nav.settings.allow_break
+                            && !b.nav.settings.allow_place
+                    );
+                    assert_eq!(b.nav.moves[0].kind, MoveKind::Descend);
+                    let end = b.nav.moves.last().unwrap().to;
+                    b.campaign = Some(c);
+                    for _ in 0..480 {
+                        let mut now = sim.snapshot();
+                        now.integrated = true;
+                        let controls = b.tick(&now, &sim.world);
+                        sim.apply(&controls);
+                        if b.nav_task.is_none() {
+                            break;
+                        }
+                    }
+                    assert!(b.nav_task.is_none(), "base {base}: {}", b.nav.status());
+                    assert_eq!(
+                        sim.snapshot().feet(),
+                        end,
+                        "base {base} {:?} {}",
+                        sim.pos,
+                        b.nav.status()
+                    );
+                    assert!(sim.world.block(s.feet().down()).unwrap().standable());
+                } else {
+                    assert_ne!(c.last.s("strategy"), Some("leave_aquifer_lip"));
+                }
+            }
+        }
+    }
+
     #[test]
     fn bypass_keeps_support_under_a_buried_gravel_cap() {
         let mut sim = Sim::new(GridWorld::flat(), crate::geom::Vec3::new(0.5, -39., 0.5));
@@ -349,13 +563,13 @@ mod tests {
         let w = &mut sim.world;
         w.set(f, "air");
         w.set(f.up(), "air");
-        assert!(bypass(&s, w).is_none());
+        assert!(bypass(&s, w, false).is_none());
         for x in -1..=3 {
             for z in -1..=2 {
                 w.set(f.offset(x, 3, z), "gravel");
             }
         }
-        let route = bypass(&s, w).expect("verified dry exit around gravel");
+        let route = bypass(&s, w, false).expect("verified dry exit around gravel");
         assert_eq!(route.last().unwrap().to.y, f.y + 2);
         for m in &route {
             assert!(retain_aquifer(&s, w, m));
@@ -394,14 +608,14 @@ mod tests {
             w.set(at(0, 0, 0), "air");
             w.set(at(0, 1, 0), "air");
             w.set(at(-1, 1, 1), "dripstone_block");
-            let moves = bypass(&s, w).expect("dry rising lane beyond the water cap");
+            let moves = bypass(&s, w, false).expect("dry rising lane beyond the water cap");
             assert_eq!(moves.len(), 11);
             assert_eq!(moves.last().unwrap().to.y, s.feet().y + 2);
             assert!(moves.iter().all(|m| retain_aquifer(&s, w, m)
                 && m.breaks.iter().all(|&p| w.block(p).unwrap().id == "stone")));
             w.set(at(2, 2, 1), "water");
             assert!(!retain_aquifer(&s, w, &moves[2]));
-            assert!(bypass(&s, w).is_none());
+            assert!(bypass(&s, w, false).is_none());
         }
     }
 
