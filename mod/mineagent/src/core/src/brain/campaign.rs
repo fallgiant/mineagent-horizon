@@ -6933,6 +6933,7 @@ mod tests {
         }].into();
         start(&mut b, &s, &w, stage.clone());
         let mut c = b.campaign.take().unwrap();
+        c.last = Json::obj(); // scout annotates the current mission result.
         c.lake_legs = Campaign::DEFAULT_LAKE_LEGS;
         (b,c,s,w,stage)
     }
