@@ -22,6 +22,7 @@ fn freshness(c: &Coverage, p: BlockPos) -> i64 {
 struct Survey {
     land: Vec<(i64, BlockPos)>,
     walls: Vec<(i64, BlockPos, i32, i32)>,
+    ledges: Vec<(i64, BlockPos, i32, i32)>,
 }
 
 fn survey(c: &Coverage, w: &dyn BlockView, f: BlockPos) -> Survey {
@@ -57,11 +58,26 @@ fn survey(c: &Coverage, w: &dyn BlockView, f: BlockPos) -> Survey {
                 // Nearby rim facing away from the established trail.
                 let score = freshness(c, p.offset(12 * x, 0, 12 * z)) - 4 * n as i64;
                 out.walls.push((score, p, x, z));
+            } else if n <= 20 && empty(w, q) && empty(w, q.down()) {
+                // Only look below a real rim. Blind holes and floating
+                // islands never become editable travel targets.
+                for drop in 2..=9 {
+                    let below = q.offset(0, -drop, 0);
+                    if !empty(w, below) {
+                        break;
+                    }
+                    if natural(w, below) {
+                        let score = drop as i64 * 12 - n as i64;
+                        out.ledges.push((score, p, x, z));
+                        break;
+                    }
+                }
             }
         }
     }
     out.land.sort_unstable_by(|a, b| b.cmp(a));
     out.walls.sort_unstable_by(|a, b| b.cmp(a));
+    out.ledges.sort_unstable_by(|a, b| b.cmp(a));
     out
 }
 
@@ -107,6 +123,51 @@ fn passage(
                 continue;
             }
             return Some(path);
+        }
+    }
+    None
+}
+
+// Start back from the rim, never by breaking the block supporting the
+// player. The last cut can be in the lip itself or a projecting lower
+// shelf. Every tread is supported before the first swing.
+fn descent(
+    c: &Coverage,
+    s: &Snapshot,
+    w: &dyn BlockView,
+    lip: BlockPos,
+    x: i32,
+    z: i32,
+) -> Option<Vec<BlockPos>> {
+    for beyond in [1, 2] {
+        for drop in 2..=9 {
+            let end = lip.offset(beyond * x, -drop, beyond * z);
+            let far = end.offset(x, 0, z);
+            if !dry_cell(w, end)
+                || !dry_cell(w, far)
+                || !dry_cell(w, far.offset(x, 0, z))
+                || exposed(s, far)
+                || near_piglin(s, far, true)
+                || c.samples
+                    .iter()
+                    .any(|q| q.y.abs_diff(far.y) <= 3 && q.dist_sqr(far) < 64)
+            {
+                continue;
+            }
+            for depth in [drop, drop + 1, drop - 1] {
+                if !(2..=8).contains(&depth) {
+                    continue;
+                }
+                let base = end.offset(-(depth + 1) * x, depth, -(depth + 1) * z);
+                if !dry_cell(w, base) || base.dist_sqr(s.feet()) > 16 * 16 {
+                    continue;
+                }
+                let mut path: Vec<_> = (0..=depth).map(|i| base.offset(i * x, -i, i * z)).collect();
+                path.extend([end, far]);
+                if valid(s, w, &path) {
+                    return Some(path);
+                }
+            }
         }
     }
     None
@@ -177,10 +238,30 @@ impl Endgame {
         // Only a fresh solo credits campaign with explicit exploration
         // and break permissions enables this controller. next() clears
         // its queued treads as soon as any permission is withdrawn.
-        if !self.cliff_enabled || !ready(s) || f != s.feet() || survey.walls.is_empty() {
+        if !self.cliff_enabled || !ready(s) || f != s.feet() {
             return None;
         }
+        let mut ledges = survey.ledges;
+        if !ledges.is_empty() {
+            let start = phase.wrapping_mul(8) % ledges.len();
+            ledges.rotate_left(start);
+            for (_, lip, x, z) in ledges.into_iter().take(8) {
+                let Some(path) = descent(c, s, &probe, lip, x, z) else {
+                    continue;
+                };
+                let base = path[0];
+                if base != f && outbound_leg(s, &probe, base).is_none() {
+                    continue;
+                }
+                self.cliff.active = Some(path);
+                self.cliff.issued = None;
+                return self.cliff.dispatch(s, w);
+            }
+        }
         let mut walls = survey.walls;
+        if walls.is_empty() {
+            return None;
+        }
         let start = phase.wrapping_mul(8) % walls.len();
         walls.rotate_left(start);
         for (_, base, x, z) in walls.into_iter().take(8) {
@@ -388,5 +469,82 @@ mod tests {
             assert_eq!(e.nether_coverage.retraced, 0);
         }
         assert!(e.spent_pocket(&s, &w).is_none());
+    }
+
+    // Translated cross-section from the interrupted fortress survey.
+    // A one-block lip and a lower projection mean that a ray to the
+    // nearest visible floor would ask for a six-block fall.
+    fn terraces(x: i32, z: i32) -> (Snapshot, GridWorld, Endgame) {
+        let (s, mut w, e) = pocket(x, z);
+        let f = s.feet();
+        for (i, top) in [-1, -1, -1, -1, -1, -1, -1, -2, -8, -9, -9, -9]
+            .into_iter()
+            .enumerate()
+        {
+            for y in -9..=top {
+                w.set(f.offset(i as i32 * x, y, i as i32 * z), "netherrack");
+            }
+        }
+        w.set(f.offset(9 * x + z, -9, 9 * z - x), "netherrack");
+        (s, w, e)
+    }
+
+    #[test]
+    fn lower_shelf_replay_leaves_a_verified_stair_and_no_large_fall() {
+        for (x, z) in DIRS {
+            let (mut s, mut w, mut e) = terraces(x, z);
+            let f = s.feet();
+            for i in 1..=10 {
+                let (_, args) = if i == 1 {
+                    e.spent_pocket(&s, &w)
+                } else {
+                    e.cliff.dispatch(&s, &w)
+                }
+                .unwrap();
+                let next = f.offset(i * x, -i.min(8), i * z);
+                let m = e.nether_move(&s, next).unwrap();
+                assert_eq!(args.i("maxFall"), Some(1));
+                assert_eq!(
+                    m.kind,
+                    if i <= 8 {
+                        MoveKind::Descend
+                    } else {
+                        MoveKind::Traverse
+                    }
+                );
+                assert_eq!(args.b("allowBreak"), Some(i <= 8));
+                for q in m.breaks {
+                    assert!([next, next.up(), next.up().up()].contains(&q));
+                    assert_eq!(w.block(q).unwrap().id, "netherrack");
+                    w.set(q, "air");
+                }
+                s.pos = next.bottom_center();
+                s.tick += 25;
+                assert!(dry_cell(&w, next));
+                assert!(
+                    nether_leg(&s, &w, f, false).is_some(),
+                    "return missing after {i}"
+                );
+            }
+            assert!(e.cliff.landed(&s, &w).is_none());
+            assert!(!e.cliff.pending());
+        }
+    }
+
+    #[test]
+    fn lower_shelf_needs_every_support_and_safe_return_headroom() {
+        for (offset, block) in [
+            ((4, -5, 0), "air"),
+            ((5, -4, 1), "lava"),
+            ((8, -6, 0), "gravel"),
+            ((9, -9, -1), "air"),
+            ((10, -8, 0), "fire"),
+            ((4, -4, 0), "nether_gold_ore"),
+        ] {
+            let (s, mut w, mut e) = terraces(1, 0);
+            w.set(s.feet().offset(offset.0, offset.1, offset.2), block);
+            assert!(e.spent_pocket(&s, &w).is_none(), "{offset:?} {block}");
+            assert!(!e.cliff.pending());
+        }
     }
 }

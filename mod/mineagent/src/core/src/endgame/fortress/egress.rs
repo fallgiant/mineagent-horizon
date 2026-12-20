@@ -140,8 +140,11 @@ fn valid(s: &Snapshot, w: &dyn BlockView, path: &[BlockPos]) -> bool {
         {
             return false;
         }
+        // The final lower tread also needs a third clear cell for
+        // the jump back up, even though the next step is level.
+        let headroom = i < n - 3 || i > 0 && p.y < path[i - 1].y;
         if i < n - 2
-            && (!cuttable(w, p) || !cuttable(w, p.up()) || i < n - 3 && !cuttable(w, p.up().up()))
+            && (!cuttable(w, p) || !cuttable(w, p.up()) || headroom && !cuttable(w, p.up().up()))
         {
             return false;
         }
@@ -304,10 +307,11 @@ impl Egress {
             let m = moves.into_iter().find(|m| {
                 m.to == to
                     && m.place.is_none()
-                    && matches!(m.kind, MoveKind::Ascend | MoveKind::Traverse)
-                    && m.breaks
-                        .iter()
-                        .all(|&q| (q == f.up().up() || q == to || q == to.up()) && cuttable(w, q))
+                    && matches!(m.kind, MoveKind::Ascend | MoveKind::Traverse | MoveKind::Descend)
+                    && m.breaks.iter().all(|&q| {
+                        let overhead = if m.kind == MoveKind::Descend { to } else { f };
+                        (q == overhead.up().up() || q == to || q == to.up()) && cuttable(w, q)
+                    })
             })?;
             let mut step = travel(to);
             step.1.set("netherCut", true);
