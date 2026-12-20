@@ -1409,6 +1409,8 @@ impl Brain {
                     !vertical::retain_gravel_branch(s,w,&self.nav.moves)
                 } else if c.last.b("gravelLift") == Some(true) {
                     !vertical::retain_gravel_exit(s, w, &self.nav.moves)
+                } else if c.last.s("strategy")==Some("shelf_descent") && c.last.b("archerDetour")==Some(true) {
+                    self.extra.settings.max_fall<1 || !super::prospect::archer::retain(s,w,&self.nav.moves)
                 } else if c.last.s("strategy") == Some("shelf_descent") {
                     let mineral = if c.last.b("diamondShelf")==Some(true) { Mineral::Diamond }
                         else if c.last.b("ironShelf")==Some(true) { Mineral::Iron }
@@ -2904,7 +2906,9 @@ impl Brain {
             && matches!(self.nav_task, Some(NavTask::Goto))
             && (return_path::exposed(s,w,s.feet())
                 || self.nav.moves.iter().skip(self.nav.index).take(2)
-                    .any(|m| return_path::exposed(s,w,m.to)))
+                    .any(|m| return_path::exposed(s,w,m.to)
+                        || c.last.s("strategy")==Some("stone_stair")
+                            && super::prospect::archer::unsafe_landing(s,m.to)))
         {
             self.nav.stop();
             self.nav_task = None;
@@ -4349,6 +4353,19 @@ impl Brain {
             goal = Goal::Block(end);
             surface_walk = Some(moves);
             strategy = "shaft_down";
+        } else if fresh_scout && stage.s("goal")==Some("credits") && stage.b("explore")!=Some(false)
+            && ids.contains(&"iron_ore") && next.i("nearbyMatches")==Some(0)
+            && self.extra.settings.max_fall>=1 && c.stationary_surveys<2
+            && let Some(moves)=super::prospect::archer::route(s,w,&c.ore_surveys)
+        {
+            c.trail.observe(s,w,true);
+            if c.stair_exit.as_ref().is_none_or(|(dim,p)| dim!=&s.dimension || p.y<origin.y) {
+                c.stair_exit=Some((s.dimension.clone(),origin));
+            }
+            c.last.set("archerDetour",true);
+            goal=Goal::Block(moves.last().unwrap().to);
+            surface_walk=Some(moves);
+            strategy="shelf_descent";
         } else if let Some((target, action)) = survey_with_depth(s, w, &ids, allow_break, c.heading, &c.ore_surveys, &mut blind_descent) {
             goal = target;
             strategy = action;
@@ -4404,6 +4421,7 @@ impl Brain {
             goal = Goal::Block(moves.last().unwrap().to);
             surface_walk = Some(moves);
             c.last.set("diamondShelf", diamond_scout);
+            c.last.set("archerDetour",false);
             c.last.set("ironShelf", ids.contains(&"iron_ore"));
             strategy = "shelf_descent";
         } else if allow_break && stage.b("freshWorld") == Some(true)
@@ -6278,6 +6296,81 @@ mod tests {
         EntityInfo {
             id, kind: kind.into(), uuid: id.to_string(), hostile: true, alive: true,
             height: 1.9, width: 0.6, pos: Vec3::new(x, 64., z), ..Default::default()
+        }
+    }
+
+    #[test]
+    fn covered_iron_scout_leaves_the_stair_that_triggers_a_retreat() {
+        use super::super::prospect::archer;
+        // Fork 6, re-centered at the upper tread. An open step north
+        // ends 4.03 blocks from a skeleton below the wall. The side
+        // passage keeps a full block in the shot line after all five cuts.
+        let layers = [
+            "......ii ...#...# .dd##.~# .ddd##.~ ..d##... ...#.... ........",
+            "......ii ...#...# ..d##.~~ .dCd##.~ ..d##... ...#.... ........",
+            ".......i ...i.... ..###..~ .CC###.. ..d##... ...#.... ........",
+            ".......i ...#.... ..#.#... .#####.. ..###... ...#.... ........",
+            "........ ...#.... ..#.#... .##.##.. ..###... ...#.... ........",
+            "........ ...#.... ..#.#... .##.##.. ..#.#... ...#.... ........",
+            "........ ...#.... ..###... .##.##.. ..#.#... ........ ........",
+            "........ ...#.... ..###... .#####.. ..#.#... ........ ........",
+        ];
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut b,mut s,mut w)=fixture();
+            w.ground=-64;
+            s.integrated=true;
+            s.pos.y=55.;
+            s.inventory[5]=Some(Item::new("stone_pickaxe",1));
+            let start_cell=s.feet();
+            let at=|x:i32,y,z:i32|start_cell.offset(x*dx-z*dz,y,z*dx+x*dz);
+            for (i,layer) in layers.iter().enumerate() {
+                for (k,row) in layer.split_whitespace().enumerate() {
+                    for (j,cell) in row.bytes().enumerate() {
+                        let id=match cell {
+                            b'.'=>continue,b'#'=>"stone",b'i'=>"diorite",b'd'=>"dirt",
+                            b'a'=>"andesite",b'C'=>"coal_ore",b'~'=>"water",
+                            b'P'=>"copper_ore",b'g'=>"gravel",_=>panic!("unexpected cell {cell}"),
+                        };
+                        w.set(at(j as i32-3,i as i32-4,k as i32-3),id);
+                    }
+                }
+            }
+            let mut archer=pressure_mob(11,"skeleton",0.,0.);
+            let (x,z)=(2.57467469,-1.99901010);
+            archer.pos=s.pos.add(Vec3::new(x*dx as f64-z*dz as f64,-4.,z*dx as f64+x*dz as f64));
+            s.entities.push(archer);
+            let low=at(0,-1,-1);
+            assert!(archer::unsafe_landing(&s,low));
+            assert!(!archer::unsafe_landing(&s,start_cell));
+            let stage=goal("credits").with("freshWorld",true).with("allowBreak",true);
+            let hint=Json::obj().with("kind","scout").with("nearbyMatches",0)
+                .with("lookFor",vec!["iron_ore","deepslate_iron_ore"]);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c=b.campaign.take().unwrap();
+            c.last=Json::obj();
+            b.scout(&mut c,&s,&w,&stage,&hint);
+            assert_eq!(c.last.b("archerDetour"),Some(true),"{}",c.last);
+            let route=&b.nav.moves;
+            assert_eq!(route.len(),2);
+            assert_eq!(route[0].to,at(-1,0,0));
+            assert_eq!(route[1].to.y,start_cell.y-1);
+            assert!(route.iter().all(|m|!archer::unsafe_landing(&s,m.to)));
+            assert!(b.nav.settings.allow_break && !b.nav.settings.allow_place);
+            let mut opened=w.clone();
+            for z in -2..=0 {for y in -4..=2 {opened.set(at(1,y,z),"air");}}
+            assert!(!archer::retain(&s,&opened,route));
+            let mut bad=w.clone();
+            bad.set(route[1].to.down(),"water");
+            assert!(!archer::retain(&s,&bad,route));
+            for m in route {
+                for &q in &m.breaks {
+                    w.set(q,"air");
+                    assert!(archer::retain(&s,&w,route));
+                }
+                s.pos=m.to.bottom_center();
+            }
+            s.entities[0].targeting_me=true;
+            assert!(!archer::retain(&s,&w,route));
         }
     }
 

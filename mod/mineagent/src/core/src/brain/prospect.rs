@@ -1,5 +1,6 @@
 //! Move within the progression survey's radius without breaking the desired ore.
 //! Use the existing pinned staircase controller for changes in elevation.
+pub(super) mod archer;
 mod shoulder;
 pub(super) mod shelf;
 pub(super) use shoulder::iron_shoulder;
@@ -637,6 +638,10 @@ pub(super) fn survey(
                 let to = origin.offset(dx * i, if descend { -i } else { 0 }, dz * i);
                 if to.y <= w.min_y() + 4
                     || !footing(w, to.down())
+                    // Mission safety uses feet, not the block center. An
+                    // open lower tread inside that radius sends us right
+                    // back up even behind a solid wall.
+                    || descend && archer::unsafe_landing(s,to)
                     || s.entities
                         .iter()
                         .any(|e| e.alive && e.hostile && e.pos.distance_sqr(to.center()) < 16.)
