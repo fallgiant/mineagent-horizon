@@ -1404,7 +1404,7 @@ impl Brain {
                     !vertical::retain_gravel_exit(s, w, &self.nav.moves)
                 } else if c.last.s("strategy") == Some("shelf_descent") {
                     self.nav.moves.iter().skip(self.nav.index).take(2)
-                        .any(|m| !super::prospect::shelf::retain(s,w,m))
+                        .any(|m| !super::prospect::shelf::retain(s,w,m,c.last.b("diamondShelf")==Some(true)))
                 } else if c.last.s("strategy") == Some("shaft_down") {
                     // The executor may advance over the completed move and
                     // issue the next swing on this very landing tick.
@@ -3498,6 +3498,7 @@ impl Brain {
         let mut blind_descent = false;
         let mut return_step = None;
         if c.last.get("gravelStair").is_some() { c.last.set("gravelStair",Json::Null); }
+        let diamond_scout = ids.contains(&"diamond_ore") || ids.contains(&"deepslate_diamond_ore");
         let fresh_scout = allow_break && stage.b("freshWorld") == Some(true)
             && next.s("kind") == Some("scout")
             && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld");
@@ -4308,10 +4309,9 @@ impl Brain {
             }
         } else if fresh_scout && stage.s("goal") == Some("credits")
             && stage.b("explore") != Some(false) && c.shelf_attempts.len() < 4
-            && (ids.contains(&"diamond_ore") || ids.contains(&"deepslate_diamond_ore")
-                || ids.contains(&"obsidian"))
+            && (diamond_scout || ids.contains(&"obsidian"))
             && let Some(moves) = super::prospect::shelf::route(s,w,&c.ore_surveys,
-                &c.shelf_attempts, if ids.contains(&"obsidian") { -48 } else { -52 })
+                &c.shelf_attempts, diamond_scout)
         {
             // When a cave ceiling blocks every straight descent, keep
             // the roof intact until there is a known lower landing. If
@@ -4324,6 +4324,7 @@ impl Brain {
             }
             goal = Goal::Block(moves.last().unwrap().to);
             surface_walk = Some(moves);
+            c.last.set("diamondShelf", diamond_scout);
             strategy = "shelf_descent";
         } else if allow_break && stage.b("freshWorld") == Some(true)
             && next.s("kind") == Some("scout") && ids.contains(&"iron_ore")
@@ -4704,7 +4705,7 @@ impl Brain {
             },
         );
         if allow_break && stage.s("goal") == Some("credits") && stage.b("freshWorld") == Some(true)
-            && (ids.contains(&"diamond_ore")
+            && (diamond_scout
                 && matches!(strategy, "stone_stair" | "shaft_down" | "prospect_level" | "shelf_descent")
                 // Preserve the last iron pick on the return for handles.
                 // Replacing it would require another iron and fuel trip.
@@ -11445,6 +11446,16 @@ mod tests {
             s.pos.y = 88.;
             s.integrated = true;
             s.inventory[2] = Some(Item::new("iron_pickaxe", 1));
+            if dx != 0 {
+                // A spare stone pick can pay for the approach, leaving
+                // a worn iron pick available for the actual ore.
+                for (slot,name,left) in [(2,"iron_pickaxe",9),(8,"stone_pickaxe",25)] {
+                    let mut pick = Item::new(name,1);
+                    pick.damage = pick.max_damage - left;
+                    s.inventory[slot] = Some(pick);
+                }
+                s.selected = 8;
+            }
             let f = s.feet();
             w.set(f.down(), "stone");
             // There is no supported tread under the first five columns.
@@ -11465,6 +11476,7 @@ mod tests {
                 .with("lookFor",vec!["diamond_ore","deepslate_diamond_ore"]);
             b.scout(&mut c,&s,&w,&stage,&hint);
             assert_eq!(c.last.s("strategy"),Some("shelf_descent"),"{}",c.last);
+            assert_eq!(c.last.b("diamondShelf"),Some(true));
             assert!(matches!(b.nav.goal, Some(Goal::Block(p)) if p == landing));
             assert_eq!(b.nav.moves.len(),6);
             assert!(b.nav.segment_complete && b.nav.settings.allow_break && !b.nav.settings.allow_place);
