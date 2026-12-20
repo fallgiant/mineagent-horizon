@@ -346,10 +346,52 @@ fn in_crown(w: &dyn BlockView, from: BlockPos) -> Option<()> {
     Some(())
 }
 
-// A giant spruce can hide every nearby trunk face beneath a cap. Search
-// up to three adjacent treads, clearing only natural leaves. Require a
-// pickup shelf and an anchor independent of the log we intend to harvest.
-// Leave the actual log selection and all item receipts to the next plan.
+// A mature oak can hide its trunk four or more treads below a broad
+// crown. Find supported log faces first so a ring of cheap, flat leaves
+// cannot consume the whole search budget before any descent is explored.
+fn timber_stances(w: &dyn BlockView, start: BlockPos, ids: &[&str]) -> Vec<BlockPos> {
+    let mut stances = Vec::new();
+    for radius in 0i32..=6 {
+        for dx in -radius..=radius {
+            let side = radius - dx.abs();
+            for dz in [-side, side]
+                .into_iter()
+                .take(if side == 0 { 1 } else { 2 })
+            {
+                for depth in 0..=6 {
+                    let log = start.offset(dx, -depth, dz);
+                    if !w.block(log).is_some_and(|b| {
+                        branch(&b)
+                            && b.breakable()
+                            && ids
+                                .iter()
+                                .any(|id| id.trim_start_matches("minecraft:") == b.id)
+                    }) || !w.block(log.down()).is_some_and(|b| branch(&b))
+                    {
+                        continue;
+                    }
+                    for (x, z) in SIDES {
+                        let at = log.offset(x, 0, z);
+                        if w.block(at.down())
+                            .is_some_and(|b| branch(&b) || b.id.ends_with("_leaves"))
+                            && w.block(at)
+                                .is_some_and(|b| pass(&b) || b.id.ends_with("_leaves"))
+                        {
+                            stances.push(at);
+                        }
+                    }
+                    if stances.len() >= 24 {
+                        return stances;
+                    }
+                }
+            }
+        }
+    }
+    stances
+}
+
+// Each new tread must already have a dry landing, anchored independently
+// of the planned cuts. Recheck from the actual position after every step.
 pub(super) fn trunk_step(s: &Snapshot, w: &dyn BlockView, ids: &[&str]) -> Option<Move> {
     let start = origin(s, w, false)?;
     in_crown(w, start)?;
@@ -357,9 +399,35 @@ pub(super) fn trunk_step(s: &Snapshot, w: &dyn BlockView, ids: &[&str]) -> Optio
         return None;
     }
     let heels = Aabb::entity(s.pos.sub(crate::geom::Vec3::new(0., 0.1, 0.)), 0.6, 0.1);
+    let stances = timber_stances(w, start, ids);
+    // Each adjacent step moves one column and descends by at most one.
+    // A lower tread can never climb back up to a rejected higher goal.
+    // When the drop is longer than the horizontal distance, the required
+    // side steps must occur in pairs to finish on the chosen column.
+    let remaining = |q: BlockPos| {
+        stances
+            .iter()
+            .filter(|p| p.y <= q.y)
+            .map(|p| {
+                let across = (p.x - q.x).abs() + (p.z - q.z).abs();
+                let down = q.y - p.y;
+                let n = across.max(down);
+                n + ((n - across) % 2)
+            })
+            .min()
+    };
     let mut seen = vec![start];
-    let mut queue = std::collections::VecDeque::from([(start, None::<Move>, Vec::new(), 0)]);
-    while let Some((at, first, cuts, depth)) = queue.pop_front() {
+    let mut queue = vec![(start, None::<Move>, Vec::<BlockPos>::new(), 0i32, 0i32)];
+    // Bound the number of expanded cells separately from route length.
+    for _ in 0..24 {
+        let Some((index, _)) = queue
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, _, cuts, depth, left))| (depth + left, *left, cuts.len()))
+        else {
+            break;
+        };
+        let (at, first, cuts, depth, _) = queue.swap_remove(index);
         let view = Cleared(w, &cuts);
         if let Some(first) = first.as_ref() {
             let eye = at.bottom_center().add(s.eye().sub(s.pos));
@@ -385,15 +453,18 @@ pub(super) fn trunk_step(s: &Snapshot, w: &dyn BlockView, ids: &[&str]) -> Optio
                 }
             }
         }
-        if depth == 3 || seen.len() >= 28 {
+        if depth == 7 || stances.is_empty() {
             continue;
         }
-        for level in [true, false] {
+        for level in [false, true] {
             for dir in SIDES {
                 let q = at.offset(dir.0, if level { 0 } else { -1 }, dir.1);
                 if seen.contains(&q) {
                     continue;
                 }
+                let Some(left) = remaining(q).filter(|&n| depth + 1 + n <= 7) else {
+                    continue;
+                };
                 let Some((_, m)) = candidate(s, &view, at, dir, level, Route::Trunk) else {
                     continue;
                 };
@@ -403,7 +474,7 @@ pub(super) fn trunk_step(s: &Snapshot, w: &dyn BlockView, ids: &[&str]) -> Optio
                 let mut next = cuts.clone();
                 next.extend_from_slice(&m.breaks);
                 seen.push(q);
-                queue.push_back((q, first.clone().or(Some(m)), next, depth + 1));
+                queue.push((q, first.clone().or(Some(m)), next, depth + 1, left));
             }
         }
     }
@@ -1274,6 +1345,67 @@ mod tests {
             w.set(p, ORANGE);
         }
         (s, w, to)
+    }
+
+    // A cropped natural oak crown. Digits are observed leaf distances,
+    // # is the main trunk, = is a lateral branch. Ground is far below
+    // every landing, so leaving the canopy blindly is not an option.
+    #[test]
+    fn tall_oak_reaches_a_supported_pickup_stance_through_a_hollow_crown() {
+        let layers = [
+            [".......", ".....=.", ".....=.", ".....#.", "......."],
+            ["....1=1", ".....1.", ".......", ".....#.", "......="],
+            ["...2212", "...1223", "...=112", "....=#.", "......."],
+            ["...3323", "..12323", ".1=1212", "..1..#.", "......4"],
+            [".434434", "4323434", "3212..3", "43234.4", ".434.65"],
+            [".545545", "543454.", "4323...", "5434565", ".5456.6"],
+            [".656...", "654565.", "54345..", "65456.6", ".656.7."],
+            [".......", "..5..6.", ".54567.", "..56...", "......."],
+        ];
+        for (dx, dz) in SIDES {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 90., 0.5));
+            let mut s = sim.snapshot();
+            let start = s.feet();
+            let at = |x, y, z| start.offset(x * dx - z * dz, y, x * dz + z * dx);
+            for (y, layer) in layers.iter().enumerate() {
+                for (z, row) in layer.iter().enumerate() {
+                    for (x, c) in row.chars().enumerate() {
+                        let id = match c {
+                            '.' => continue,
+                            '#' => "oak_log[axis=y]".to_owned(),
+                            '=' => "oak_log[axis=x]".to_owned(),
+                            _ => format!("oak_leaves[distance={c},persistent=false,waterlogged=false]"),
+                        };
+                        sim.world
+                            .set(at(x as i32 - 1, y as i32 - 7, z as i32 - 4), &id);
+                    }
+                }
+            }
+            let t = at(4, -4, -1);
+            assert!(trunk_step(&s, &sim.world, &["birch_log"]).is_none());
+            let mut visited = vec![start];
+            for _ in 0..7 {
+                let m = trunk_step(&s, &sim.world, &["oak_log"]).expect("route to supported trunk");
+                assert!(!visited.contains(&m.to));
+                assert!(matches!(m.kind, MoveKind::Traverse | MoveKind::Descend));
+                assert!(m.place.is_none() && !m.sprint);
+                for &cut in &m.breaks {
+                    assert_ne!(cut, s.feet().down());
+                    assert!(natural(&sim.world, cut).is_some());
+                    sim.world.set(cut, "air");
+                }
+                s.pos = m.to.bottom_center();
+                visited.push(m.to);
+                if m.to.y == t.y && m.to.dist_sqr(t) == 1 {
+                    break;
+                }
+            }
+            assert_eq!(s.feet().y, t.y);
+            assert_eq!(s.feet().dist_sqr(t), 1);
+            assert!(interact::exposed_hit(&sim.world, s.eye(), t).is_some());
+            let floor = s.feet().down();
+            assert!(branch(&sim.world.block(floor).unwrap()) || anchored(&sim.world, floor, &[t]));
+        }
     }
 
     #[test]
