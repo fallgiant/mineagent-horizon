@@ -453,6 +453,19 @@ fn surface_margin(args: &Json, s: &Snapshot) -> bool {
 // the first animal drop before the second can be collected. Keep room for
 // both while quiet. Prefer a tail already backed by a full matching stack.
 // Dirt, gravel, fuel, crops and food (including emergency food) stay put.
+// After consuming eight blocks to craft a furnace, keep every remaining
+// scaffold and release only a partial stack of incidental decorative stone.
+fn furnace_output(args: &Json, s: &Snapshot) -> bool {
+    if s.count("furnace") == 0 || s.count("chicken") == 0 || s.count("crafting_table") == 0
+        || !solo_identity(args,s) || s.feet().y < 48 || s.inventory_pending
+        || args.b("discardSurplus") != Some(true)
+        || !matches!(s.dimension.as_str(),"overworld"|"minecraft:overworld")
+        || crate::progression::deep_meal::reserve(s) != 0 { return false; }
+    let reserve = |id: &str| s.inventory.iter().take(36).flatten()
+        .filter(|i| regular(i) && i.short()==id).map(|i|i.count).sum::<u32>().min(192);
+    reserve("cobblestone") + reserve("cobbled_deepslate") >= 376
+}
+
 fn chicken_room(args: &Json, s: &Snapshot) -> bool {
     solo_identity(args,s) && s.feet().y >= 48 && !s.inventory_pending
         && matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
@@ -469,12 +482,13 @@ fn surface_tail(args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
     // The normal surface margin closes as health drops. A returning
     // miner may still have six full scaffold stacks plus two tails and
     // no place for the first food drop. Preserve all six full stacks.
+    let output = free == 0 && furnace_output(args,s);
     let hungry = (free == 0 || free == 1 && chicken_room(args,s)) && (s.food <= 14 || s.health < 14.)
         && s.health > args.f("retreatHealth").unwrap_or(9.).clamp(9.,20.) as f32
         && args.b("discardSurplus") == Some(true) && solo_identity(args,s)
         && matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
         && crate::progression::deep_meal::reserve(s) == 0
-        && full_stacks(s,"cobblestone") >= 3 && full_stacks(s,"cobbled_deepslate") >= 3;
+        && (output || full_stacks(s,"cobblestone") >= 3 && full_stacks(s,"cobbled_deepslate") >= 3);
     if free >= 2 || s.feet().y < 48 || (!hungry && !surface_margin(args,s)) || s.eye_in_water
         || s.vehicle_id.is_some()
         || s.entities.iter().any(|e| e.alive && (e.targeting_me || e.fuse_lit))
@@ -482,13 +496,14 @@ fn surface_tail(args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
     if s.inventory_pending { return None; }
     if hungry {
         return (9..36).filter_map(|slot| {
+            if output { return None; }
             let it = s.item(slot)?;
             (regular(it) && it.count < 64 && matches!(it.short(), "cobblestone" | "cobbled_deepslate"))
                 .then_some((it.count,slot))
         }).min().map(|(_,slot)|slot).or_else(|| {
             // A partial scaffold stack in the hotbar is never eligible.
             // Keep the same six full stacks, fuel, logs and cooking kit.
-            if !chicken_room(args,s) { return None; }
+            if !output && !chicken_room(args,s) { return None; }
             (9..36).filter_map(|slot| {
                 let it = s.item(slot)?;
                 (regular(it) && it.count < 64 && matches!(it.short(),"andesite"|"diorite"|"granite"|"tuff"))
@@ -2184,6 +2199,25 @@ mod tests {
         s.inventory[16] = None;
         s.millis += 6000;
         assert!(!b.pack_supplies(&args,&s,&w));
+    }
+
+    #[test]
+    fn cooking_output_preserves_the_remainder_after_furnace_crafting() {
+        let mut s = full();
+        s.integrated = true;
+        s.food = 11;
+        s.inventory[9..12].fill(Some(Item::new("cobblestone",64)));
+        s.inventory[12..15].fill(Some(Item::new("cobbled_deepslate",64)));
+        s.inventory[9] = Some(Item::new("cobblestone",56));
+        for (slot,id) in [(15,"crafting_table"),(16,"furnace"),(17,"chicken"),(18,"granite")] {
+            s.inventory[slot] = Some(Item::new(id,1));
+        }
+        let args = Json::obj().with("goal","dragon").with("pinnedGather",true)
+            .with("creditsRun",true).with("freshWorld",true).with("discardSurplus",true);
+        assert_eq!(surface_tail(&args,&s,0),Some(18));
+        assert_eq!(surface_tail(&args,&s,1),None);
+        s.inventory[9] = Some(Item::new("cobblestone",55));
+        assert_eq!(surface_tail(&args,&s,0),None);
     }
 
     #[test]
