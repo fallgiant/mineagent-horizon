@@ -3660,6 +3660,15 @@ impl Brain {
                 return_step=moves.pop();
                 strategy="cut_return_step";
             }
+        } else if stage.s("goal")==Some("credits") && stage.b("freshWorld")==Some(true)
+            && stage.b("explore")!=Some(false) && (food_search || next.s("kind")==Some("scout"))
+            && let Some(bank)=c.boat.resume_deck(s,w,allow_break)
+        {
+            c.last.set("strategy","recover_boat_footing");
+            c.last.set("destination",bank.arr());
+            c.phase="boating";
+            c.next=s.millis;
+            return;
         } else if let Some(support) = crate::forage::ledge_support(s,w) {
             goal = Goal::Block(support);
             strategy = "recover_footing";

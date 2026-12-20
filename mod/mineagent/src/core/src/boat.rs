@@ -260,10 +260,14 @@ fn wade_lane(s: &Snapshot, w: &dyn BlockView, from: BlockPos, bank: BlockPos) ->
     let at = bank.bottom_center();
     let dx = (bank.x - from.x).signum();
     let dz = (bank.z - from.z).signum();
+    // A narrow beach can have a perfectly usable one-step exit.
+    // Keep the extra jump clearance over the takeoff block below.
+    let exit = bank.offset(dx, 0, dz);
     if s.eye_in_water || s.in_lava || s.on_fire || s.air < 180 || s.health < 12.
         || s.hurt_time > 0 || s.damage_taken > 0. || hazard(s, s.pos) || hazard(s, at)
         || (s.pos.y - at.y).abs() > 1.1 || s.pos.sub(at).horizontal_length() > 4.
-        || !pickup_support(w, at) || !dry(w, bank.offset(dx, 0, dz))
+        || !pickup_support(w, at)
+        || !(dry(w, exit) || dry(w, exit.up()) && supported(w, exit.down()))
     {
         return false;
     }
@@ -655,6 +659,44 @@ impl Boat {
     pub fn active(&self) -> bool {
         self.phase != Phase::Idle
     }
+    // A saved or interrupted crossing can leave both feet on a hull. Its
+    // collision surface is a walking origin, never proof of ownership.
+    pub(crate) fn resume_deck(
+        &mut self, s: &Snapshot, w: &dyn BlockView, allow_break: bool,
+    ) -> Option<BlockPos> {
+        if self.active() || (self.wade.is_some() && s.tick < self.retry_after)
+            || !s.integrated || !s.in_world || s.creative || s.dead
+            || !matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
+            || !s.vehicle_observed || s.vehicle_id.is_some() || s.vehicle.is_some()
+            || !s.on_ground || s.in_water || s.gliding || s.screen_open || s.menu.is_some()
+            || !s.pos.is_finite() || !s.vel.is_finite() || s.vel.horizontal_length() > 0.055
+            || s.players.iter().any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+            || s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
+        {
+            return None;
+        }
+        let mut decks = s.entities.iter().filter(|e| {
+            let d = s.pos.sub(e.pos);
+            e.alive && hull(e.short_kind()) && d.is_finite()
+                && d.x.abs().max(d.z.abs()) <= 0.6875 && (d.y - 0.5625).abs() < 0.09
+                && e.vel.horizontal_length() <= 0.055
+        });
+        let deck = decks.next()?;
+        if decks.next().is_some() { return None; }
+        let (from, bank) = shallow_bank(s, w, s.feet().y - 1, self.target)?;
+        if !(allow_break && self.outcome == "missed_landing"
+            && self.id == Some(deck.id) && self.recovery.deployed == Some(deck.id)
+            && self.recovery.permitted && self.item == deck.short_kind()
+            && s.empty_boat_ids.contains(&deck.id)
+            && s.tick.checked_sub(self.phase_tick).is_some_and(|age| age <= 80))
+        {
+            self.recovery = Recovery::default();
+        }
+        self.wade = Some((from, bank));
+        self.transition(s, Phase::Land);
+        Some(bank)
+    }
+
     pub fn report(&self) -> Json {
         let last_launch = self.voyage.destination.map(|dest| {
             let launch_yaw = yaw_of(self.launch.sub(self.bank));
@@ -1513,7 +1555,9 @@ impl Boat {
             return;
         }
         let delta = hull.sub(s.pos).horizontal();
-        if !(0.9..=2.25).contains(&delta.length()) {
+        if !(0.9..=2.25).contains(&delta.length())
+            && !(self.wade.is_some() && waded_fetch_lane(w, r.anchor, hull))
+        {
             return;
         }
         let yaw = yaw_of(delta);
@@ -1890,7 +1934,20 @@ impl Boat {
             }
             return self.end_recovery(s, "ambiguous_hull");
         }
-        let at = hull.pos.add(Vec3::new(0., 0.3, 0.));
+        // A dismounted hull can be just beyond center reach. Only aim
+        // inside its near side if we can also retrieve a waterline drop.
+        let shore = s.pos.sub(hull.pos).horizontal();
+        let wide = self.wade.is_some() && shore.length() > 2.25;
+        let mut at = hull.pos.add(Vec3::new(0., 0.3, 0.));
+        if wide {
+            if !(1.3..=1.45).contains(&hull.width) || hull.height < 0.4
+                || s.food < 10 || s.health < 16. || s.air < 250 || s.air < s.max_air - 10
+                || s.sprinting || !waded_fetch_lane(w, self.recovery.anchor, hull.pos)
+            {
+                return self.end_recovery(s, "no_fetch_lane");
+            }
+            at = at.add(shore.normalize().scale(0.54));
+        }
         if self.recovery.gone
             || !hull.alive
             || hull.short_kind() != self.item
@@ -2412,6 +2469,13 @@ impl Boat {
         }
         c
     }
+}
+
+fn waded_fetch_lane(w: &dyn BlockView, home: Vec3, hull: Vec3) -> bool {
+    let delta = hull.sub(home).horizontal();
+    let axis = view_vector((yaw_of(delta) / 90.).round() * 90., 0.);
+    (2.25..=2.8).contains(&delta.length()) && offshore(hull, home, axis)
+        && fetch_lane(w, home, axis)
 }
 
 fn offshore(pos: Vec3, home: Vec3, axis: Vec3) -> bool {
@@ -4297,6 +4361,108 @@ mod tests {
             ..Default::default()
         };
         (b, s, w)
+    }
+
+    fn stepped_shore(dx: i32, dz: i32) -> (Boat, Snapshot, GridWorld, BlockPos) {
+        let (mut b, mut s, mut w) = shallow_dismount(dx, dz);
+        let from = s.feet();
+        let bank = from.offset(2 * dx, 0, 2 * dz);
+        let axis = Vec3::new(dx as f64, 0., dz as f64);
+        for p in [bank.down(), from.offset(dx, -2, dz)] {
+            for y in 0..3 { w.set(p.offset(0, -y, 0), "sand"); }
+        }
+        w.set(bank, "air");
+        w.set(bank.offset(dx, 0, dz), "grass_block");
+        w.set(from.down().down(), "water");
+        s.pos = from.bottom_center().sub(axis.scale(0.44)).add(Vec3::new(0., 0.09, 0.));
+        s.integrated = true;
+        s.max_air = 300;
+        s.inventory = vec![None; 41];
+        s.entity_reach = 3.;
+        s.attack_strength = 1.;
+        s.empty_boat_ids = vec![17];
+        s.entities.push(entity(from.bottom_center().sub(axis.scale(0.69)).sub(Vec3::new(0., 0.48, 0.))));
+        b.item = "oak_boat".into();
+        b.count = 1;
+        b.recovery.permitted = true;
+        b.recovery.deployed = Some(17);
+        (b, s, w, bank)
+    }
+
+    #[test]
+    fn stepped_beach_recovers_only_after_wading_to_dry_footing() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (mut b, mut s, w, bank) = stepped_shore(dx, dz);
+            let step = b.tick(&s, &w).unwrap();
+            assert_eq!(step.forward, 1.);
+            assert!(!step.attack_click);
+            s.pos = bank.bottom_center();
+            s.tick += 12;
+            let aim = b.tick(&s, &w).unwrap();
+            assert_eq!(b.phase, Phase::Recover);
+            assert!(!aim.attack_click && !aim.moving());
+            s.yaw = aim.yaw.unwrap();
+            s.pitch = aim.pitch.unwrap();
+            s.crosshair = Some(Crosshair::Entity { id: 17 });
+            for _ in 0..8 {
+                s.tick += 5;
+                assert!(b.tick(&s, &w).unwrap().attack_click);
+            }
+            let drop = s.entities[0].pos;
+            s.entities = vec![EntityInfo {
+                id: 48, kind: "minecraft:item".into(), pos: drop, alive: true,
+                ..Default::default()
+            }];
+            s.empty_boat_ids.clear();
+            s.crosshair = None;
+            s.tick += 1;
+            b.tick(&s, &w).unwrap();
+            s.tick += 10;
+            b.tick(&s, &w).unwrap();
+            let axis = b.recovery.fetch.unwrap().axis;
+            s.pos = bank.bottom_center().add(axis.scale(1.9)).sub(Vec3::new(0., 0.5, 0.));
+            s.in_water = true;
+            s.on_ground = false;
+            s.entities.clear();
+            s.inventory[0] = Some(Item::new("oak_boat", 1));
+            s.tick += 12;
+            assert!(b.tick(&s, &w).unwrap().jump);
+            assert!(b.last_recovery.is_none());
+            s.pos = bank.bottom_center();
+            s.in_water = false;
+            s.on_ground = true;
+            s.tick += 12;
+            b.tick(&s, &w).unwrap();
+            assert_eq!(b.last_recovery.unwrap().i("vehicleId"), Some(17));
+        }
+    }
+
+    #[test]
+    fn deck_reentry_does_not_infer_ownership_or_ignore_unsafe_exits() {
+        for case in ["saved", "expired", "denied", "foreign", "recent", "roof", "missing", "gap"] {
+            let (mut b, mut s, mut w, bank) = stepped_shore(0, 1);
+            b.finish(&s, "missed_landing");
+            match case {
+                "saved" => b = Boat::default(),
+                "expired" => s.tick += 100,
+                "foreign" => b.recovery.deployed = Some(21),
+                "roof" => w.set(bank.offset(0, 1, 1), "stone"),
+                "missing" => s.entities.clear(),
+                "gap" => w.set(bank.offset(0, -2, -1), "water"),
+                _ => {}
+            }
+            let resume = b.resume_deck(&s, &w, case != "denied");
+            if matches!(case, "roof" | "missing" | "gap") {
+                assert!(resume.is_none(), "{case}");
+                continue;
+            }
+            assert_eq!(resume, Some(bank), "{case}");
+            assert_eq!(b.tick(&s, &w).unwrap().forward, 1.);
+            s.pos = bank.bottom_center();
+            s.tick += 12;
+            assert!(!b.tick(&s, &w).unwrap().attack_click);
+            assert_eq!(b.active(), case == "recent", "{case}");
+        }
     }
 
     #[test]
