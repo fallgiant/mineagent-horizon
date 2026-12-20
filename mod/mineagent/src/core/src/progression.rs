@@ -3870,6 +3870,43 @@ pub(crate) fn quiet_zombified_group(s: &Snapshot, args: &Json) -> bool {
         })
 }
 
+// Deploying one private furnace frees its own slot. A single complete
+// meal stack then moves into the empty input and is consumed one-for-one.
+// Its slot receives the cooked food, the fuel slot takes any leftovers,
+// and the original furnace slot remains available for recovery. Never
+// assume partial, split, mixed or container-returning loads balance out.
+// The workshop still verifies actual space before each extraction.
+fn meal_replaces_input(s: &Snapshot, next: &Json) -> bool {
+    if next.s("tool") != Some("furnace.smelt") || !s.integrated || !s.in_world
+        || s.creative || s.dead || !s.on_ground || s.in_water || s.in_lava || s.on_fire
+        || s.inventory_pending || s.menu.is_some() || s.screen_open || s.using_item
+        || s.hurt_time > 0 || s.damage_taken > 0. || s.vehicle.is_some() || s.gliding
+        || s.entities.iter().any(|e| e.short_kind() == "player"
+            || e.alive && (e.hostile || e.targeting_me || e.fuse_lit) && e.pos.distance_sqr(s.pos) <= 144.)
+    {
+        return false;
+    }
+    let Some(job) = next.get("arguments") else { return false; };
+    let (Some(raw), Some(out), Some(fuel), Some(count)) =
+        (job.s("input"), job.s("output"), job.s("fuel"), job.i("count")) else { return false; };
+    if job.b("privateFurnace") != Some(true) || job.b("cleanupAfter") != Some(true)
+        || job.get("ironAfterMeal").is_some() || !(1..=8).contains(&count)
+        || !COOK.contains(&(short(raw), short(out)))
+        || !(matches!(short(fuel), "coal" | "charcoal" | "stick") || short(fuel).ends_with("_planks"))
+    {
+        return false;
+    }
+    let plain = |id: &str| {
+        let mut stacks = s.inventory.iter().take(36).flatten().filter(|it| it.id == id);
+        let it = stacks.next()?;
+        (stacks.next().is_none() && it.plain_stack && it.enchantments.is_empty()
+            && it.damage == 0 && it.max_damage == 0 && (1..=64).contains(&it.count)).then_some(it.count)
+    };
+    plain("minecraft:furnace") == Some(1) && plain(raw) == Some(count as u32)
+        && plain(fuel).zip(workshop::burn_ticks(fuel))
+            .is_some_and(|(n, ticks)| n * ticks >= count as u32 * 200)
+}
+
 /// Plan a step from real game observations. `count` means a carried total,
 /// unlike the relative output count of a crafting job. `eyeReserve` is the
 /// additional allowance for travel beyond the twelve empty frames.
@@ -4436,6 +4473,8 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     if next.s("tool").is_some_and(|tool| tool != "player.eat")
         && s.inventory.len() >= 36
         && s.inventory.iter().take(36).all(Option::is_some)
+        && !(solo_miner && stage == "food" && args.b("creditsRun") == Some(true)
+            && args.b("allowPlace") == Some(true) && meal_replaces_input(s, &next))
     {
         let output = next.get("verify").and_then(Json::as_array).and_then(|a| a.first());
         if !output.is_some_and(|check| check.s("item").is_some_and(|id| {
@@ -5322,6 +5361,34 @@ mod tests {
         s.inventory[35] = Some(Item::new("spruce_log", 1));
         assert_eq!(next(&go(&s, &w, resource("log", 2))).s("tool"), Some("baritone.mine"));
     }
+    #[test]
+    fn meal_capacity_requires_a_single_complete_private_load() {
+        let mut s = snapshot(&[("porkchop", 2), ("stick", 4), ("furnace", 1)]);
+        s.integrated = true;
+        s.on_ground = true;
+        s.inventory[3..36].fill(Some(Item::new("stone_pickaxe", 1)));
+        let job = Json::obj().with("input", "minecraft:porkchop").with("count", 2)
+            .with("output", "minecraft:cooked_porkchop").with("fuel", "minecraft:stick")
+            .with("privateFurnace", true).with("cleanupAfter", true);
+        let allows = |snap: &Snapshot, a: Json| meal_replaces_input(snap,
+            &Json::obj().with("tool", "furnace.smelt").with("arguments", a));
+        assert!(allows(&s, job.clone()));
+        assert!(!allows(&s, job.clone().with("count", 1)));
+        assert!(!allows(&s, job.clone().with("ironAfterMeal", 1)));
+        assert!(!allows(&s, job.clone().with("privateFurnace", false)));
+        assert!(!allows(&s, job.clone().with("cleanupAfter", false)));
+        for slot in 0..=2 {
+            let mut changed = s.clone();
+            changed.inventory[slot].as_mut().unwrap().plain_stack = false;
+            assert!(!allows(&changed, job.clone()));
+            changed = s.clone();
+            changed.inventory[3] = changed.inventory[slot].clone();
+            assert!(!allows(&changed, job.clone()));
+        }
+        s.inventory[1].as_mut().unwrap().count = 3;
+        assert!(!allows(&s, job));
+    }
+
     #[test]
     fn food_requires_a_real_reserve_and_hunger_recovery() {
         let mut s = snapshot(&[("bread", 4)]);

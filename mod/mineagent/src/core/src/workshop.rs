@@ -3527,6 +3527,59 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn full_survival_pack_cooks_the_only_chicken_and_recovers_every_other_stack() {
+        // H7 after picking up an egg and a chicken. The only partial
+        // cobblestone stack is in the hotbar and must remain protected.
+        let mut b = Bench::new();
+        for (i, (id, count)) in [
+            ("cobblestone", 40), ("wildflowers", 1), ("iron_pickaxe", 1), ("wheat_seeds", 6),
+            ("diamond_pickaxe", 1), ("cobblestone", 64), ("water_bucket", 1), ("iron_sword", 1),
+            ("egg", 1), ("dirt", 64), ("white_wool", 2), ("stone_pickaxe", 1),
+            ("bucket", 1), ("andesite", 64), ("pink_petals", 3), ("rose_bush", 1),
+            ("crafting_table", 1), ("chicken", 1), ("azure_bluet", 1), ("gravel", 2),
+            ("flint_and_steel", 1), ("stone_pickaxe", 1), ("wooden_pickaxe", 1), ("rotten_flesh", 2),
+            ("cobblestone", 64), ("dirt", 64), ("cobblestone", 64), ("cobbled_deepslate", 64),
+            ("furnace", 1), ("birch_log", 4), ("stick", 8), ("cobbled_deepslate", 64),
+            ("cobbled_deepslate", 64), ("string", 2), ("peony", 1), ("feather", 3),
+            ("iron_boots", 1), ("iron_leggings", 1), ("iron_chestplate", 1), ("iron_helmet", 1),
+            ("shield", 1),
+        ].into_iter().enumerate() {
+            b.sim.give(i, id, count);
+        }
+        b.sim.selected = 7;
+        let mut before = b.snapshot();
+        before.integrated = true;
+        assert!(!can_accept(&before, &Item::new("cooked_chicken", 1)));
+        let args = Json::obj().with("goal", "dragon").with("creditsRun", true)
+            .with("freshWorld", true).with("pinnedGather", true).with("allowBreak", true)
+            .with("allowPlace", true).with("discardSurplus", false);
+        let events = crate::agent::EventStore::new("qa".into());
+        let plan = |s: &Snapshot, a: &Json| crate::progression::plan(s, &b.sim.world, &events, a);
+        for flag in ["allowBreak", "allowPlace", "freshWorld", "creditsRun"] {
+            let denied = plan(&before, &args.clone().with(flag, false));
+            assert_eq!(denied.get("next").unwrap().s("kind"), Some("make_room"), "{flag}: {denied}");
+        }
+        let result = plan(&before, &args);
+        let next = result.get("next").unwrap();
+        assert_eq!(next.s("tool"), Some("furnace.smelt"), "{result}");
+        let job = next.get("arguments").unwrap().clone();
+        assert_eq!(job.s("fuel"), Some("minecraft:stick"));
+        let mut ws = Workshop::default();
+        start(&mut b, &mut ws, "furnace.smelt", job).unwrap();
+        let (ok, receipt) = b.run(&mut ws, 1000);
+        assert!(ok && b.stations.is_empty(), "{receipt}");
+        let after = b.snapshot();
+        assert_eq!(after.count("cooked_chicken"), 1);
+        assert_eq!(after.count("chicken"), 0);
+        assert_eq!(after.count("stick"), 6);
+        for it in before.inventory.iter().flatten() {
+            if !matches!(it.short(), "chicken" | "stick") {
+                assert_eq!(after.count(&it.id), before.count(&it.id), "{}", it.id);
+            }
+        }
+    }
+
+    #[test]
     fn private_furnace_smelts_and_is_recovered() {
         let mut b = Bench::new();
         // A borrowed furnace nearby must be skipped under privateFurnace.
