@@ -1,0 +1,3 @@
+{"event":"result","supplied":true,"creditsEligible":false,"ok":true,"seconds":190.01,"timing":{"gameTicks":18991,"gameSeconds":949.55,"effectiveTPS":99.99},"initialInputSeq":37,"inputSeq":37,"confirmed":1,"bedDamage":19.987319946289062,"creditsSeen":true}
+{"event":"mixed_audit","outcome":"supplied_mixed_win","renderDistance":10,"warmStart":false,"dragonKilled":true,"seenCredits":true,"suite":"cycle","supplied":true,"creditsEligible":false}
+{"event":"verdict","passed":true,"outcome":"supplied_mixed_win","version":"native-7ec3f5b-a02b8352ca2c","requireMixed":true,"ironKit":true,"suite":"cycle","supplied":true,"creditsEligible":false}
