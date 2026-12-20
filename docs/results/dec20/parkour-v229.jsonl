@@ -1,0 +1,3 @@
+{"event":"verdict","version":"native-7ec3f5b-70feea0fd642","passed":true,"supplied":true,"creditsEligible":false,"case":"shallow","depth":1,"crossingTicks":35,"frames":57,"peak":1.252,"crossingFrames":7,"lateral":0.0,"speed":{"rate":100,"multiplier":5}}
+{"event":"verdict","version":"native-7ec3f5b-70feea0fd642","passed":true,"supplied":true,"creditsEligible":false,"case":"deep","depth":2,"crossingTicks":44,"frames":69,"peak":0,"crossingFrames":9,"lateral":5.938002359423695,"speed":{"rate":100,"multiplier":5}}
+{"event":"verdict","version":"native-7ec3f5b-70feea0fd642","passed":true,"supplied":true,"creditsEligible":false,"case":"walk","depth":1,"crossingTicks":47,"frames":73,"peak":0.252,"crossingFrames":13,"lateral":0.0,"speed":{"rate":100,"multiplier":5}}

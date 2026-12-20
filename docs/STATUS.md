@@ -1,5 +1,17 @@
 # Horizon MineAgent verification
 
+## December 20 accelerated trials
+
+**Fresh survival streak remains at 0/3.** Two unassisted starts reached the Nether. One lost equipment to an Enderman and later fell in lava. The other exhausted its search on a Nether shelf. On replay the bot left the corner, circled the shelf and died to a ghast fireball. Replays and supplied fixtures are excluded from the streak.
+
+* [Parkour](results/dec20/parkour-v229.jsonl) on build 229 crossed the shallow trench in 35 ticks with a jump and 47 with jumping disabled. It routed around the deeper trench in 44 ticks. Each result is a single trial at a requested 100 TPS.
+* [Two-deep lava](results/dec20/lava-v229.jsonl) on the same build used one support block, mined and collected one obsidian, recovered water and took no damage. This verifies one pickup on a prepared bank. A full portal requires additional steps.
+* [Supplied End](results/dec20/end-mixed-v220.jsonl) on build 220 reached credits in 190.01 wall seconds at 99.99 TPS. One bed dealt 19.99 damage before the bot switched to crystal removal and conventional combat. The input sequence stayed at 37, and the save recorded both the kill and credits. A subsequent cycle-only trial on build 229 dealt 32.76 damage with one bed and missed the cycle.
+
+The lab requests 200 TPS for fresh trials and 100 TPS for focused replays and fixtures. The client confirms simulation speed before handoff. Actual throughput varies with load. Trial clocks, inventory checks, the input audit and saved-world checks remain separate. Development builds use the isolated test selector.
+
+## Installed fleet
+
 The December 18 fleet selector was updated to `native-7ec3f5b-f1857ad38446` with bridge SHA-256 `95bed7e30cf567ed39a38b59b38f719a75eb59ce9f9a53c32088fe2307f5edb0`. Horizon targets nightly `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`, Minecraft 26.3. The original Fabric fleet remains available. The Rust build uses native equivalents and its own performance settings. Fabric jars do not load into it.
 
 Build 209 comes from `f4ae895`. The integrated suite passed 2,066 Rust core tests, 15 native adapter tests and 1,087 Python tests. This version protects named inventory stacks, reserves cooking space and remembers the route back to unfinished End portal frames.
