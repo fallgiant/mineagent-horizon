@@ -225,6 +225,38 @@ class EdgeCast(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             lab.fan_proof(0,[a,b],clicks)
 
+    def test_confirmed_fan_click_can_be_reobserved_until_native_retirement(self):
+        _,rows,*_ = fan_evidence(2)
+        sample = rows[15]["compactEdgeTrace"]["clicks"][-1]
+        early = dict(sample,tick=467,observedTick=470)
+        final = dict(early,observedTick=471)
+        for seq in ([early,final],[final,early],[early,final,early,final]):
+            traces = [dict(clicks=[c]) for c in seq]
+            self.assertEqual(lab.pickup_receipts(traces,450,900),{467:final})
+        next_click = dict(early,tick=474,observedTick=478)
+        with self.assertRaisesRegex(RuntimeError, "Overlapping lava"):
+            lab.pickup_receipts([dict(clicks=[early,next_click,dict(final,observedTick=475)])],450,900)
+        for change in (dict(observedTick=466),dict(observedTick=900),dict(observedTick=470.0),
+                       dict(observedTick=472),dict(emptyAfter=True),dict(lavaBefore=1),
+                       dict(target=[1,2,3]),dict(unloadedSources=1),dict(lostSources=[]),
+                       dict(feet=[]),dict(extra=1)):
+            with self.assertRaises(RuntimeError):
+                lab.pickup_receipts([dict(clicks=[final,dict(early,**change)])],450,900)
+
+    def test_fan_window_must_include_latest_confirmation_even_with_a_burst(self):
+        _,rows,*_ = fan_evidence(2)
+        before,after = rows[14:16]
+        receipts = [rows[i]["compactEdgeTrace"]["clicks"][-1] for i in (15,17,19,21)]
+        first = receipts[0]
+        late = dict(first,observedTick=first["tick"]+4)
+        for seq in ([late,*receipts],[*receipts,late]):
+            clicks = lab.pickup_receipts([dict(clicks=seq)],0,400)
+            after = dict(after,tick=first["tick"]+3)
+            with self.assertRaisesRegex(RuntimeError, "No independent oblique"):
+                lab.fan_proof(2,[before,after],clicks)
+            proof = lab.fan_proof(2,[before,dict(after,shoreReadTick=late["observedTick"])],clicks)
+            self.assertEqual(proof["observedOblique"],[tuple(first["target"])])
+
     def test_fast_fan_burst_restores_an_evicted_receipt_and_independent_source_pair(self):
         for turn in range(4):
             _,rows,changes,events,case = fan_evidence(turn)

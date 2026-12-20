@@ -12,6 +12,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from threading import Event
+import json
 import math
 import os
 from pathlib import Path
@@ -397,6 +398,39 @@ def fan_proof(turn, frames, clicks):
     return dict(obliqueSources=angled, observedOblique=observed)
 
 
+def pickup_receipts(traces, start, lit):
+    """Merge repeated reads of one native click without extending its proof window."""
+    clicks = {}
+    for trace in traces:
+        for c in trace.get("clicks", []):
+            if c.get("kind") != "collectLava" or c.get("confirmed") is not True:
+                continue
+            tick, observed = c.get("tick"), c.get("observedTick")
+            check(type(tick) is int and type(observed) is int and start <= tick <= observed < lit,
+                  "Invalid lava pickup clock")
+            prior = clicks.get(tick)
+            if prior is not None:
+                # edge::Trace::observe refreshes the same receipt each poll.
+                # The first confirmed poll at age >= 4 retires it. Burst
+                # traces arrive out of order, so keep the latest observation
+                # for independent terrain/inventory bracketing. Every other
+                # field must match, including JSON types (True != 1 here).
+                earlier = min(prior["observedTick"], observed)
+                check((prior["observedTick"] == observed or earlier - tick < 4)
+                      and json.dumps(dict(prior, observedTick=observed), sort_keys=True, allow_nan=False)
+                      == json.dumps(c, sort_keys=True, allow_nan=False),
+                      "Conflicting lava pickup receipt")
+                if observed <= prior["observedTick"]:
+                    continue
+            clicks[tick] = c
+    # The controller cannot initiate a second scoop while still
+    # confirming the previous one. A same-tick handoff is legal.
+    ticks = sorted(clicks)
+    check(all(clicks[a]["observedTick"] <= b for a,b in zip(ticks,ticks[1:])),
+          "Overlapping lava pickup receipts")
+    return clicks
+
+
 def irregular_receipts(turn, case, frames, lit):
     """Cross-check the native three-action history with separate block and inventory reads."""
     center = at(turn, 2, -1, 0)
@@ -408,19 +442,12 @@ def irregular_receipts(turn, case, frames, lit):
     if case == "fan":
         timeline, supplemental = fan_evidence(frames)
         traces.extend(supplemental)
-    clicks = {}
-    for trace in traces:
-        for c in trace.get("clicks", []):
-            if c.get("kind") == "collectLava" and c.get("confirmed") is True:
-                check(c["tick"] not in clicks or clicks[c["tick"]] == c,
-                      "Conflicting lava pickup receipt")
-                clicks[c["tick"]] = c
+    clicks = pickup_receipts(traces, frames[0]["tick"], lit["tick"])
     receipts = []
-    for tick, c in sorted(clicks.items()):
+    for _, c in sorted(clicks.items()):
         check(c["unloadedSources"] == 0 and len(c["lostSources"]) == 1
               and c["emptyBefore"] == c["emptyAfter"] + 1 and c["emptyAfter"] >= 0
-              and c["lavaBefore"] + 1 == c["lavaAfter"] and c["lavaBefore"] >= 0
-              and frames[0]["tick"] <= tick <= c["observedTick"] < lit["tick"],
+              and c["lavaBefore"] + 1 == c["lavaAfter"] and c["lavaBefore"] >= 0,
               ("Unproven lava pickup", c))
         loss = tuple(c["lostSources"][0])
         check(loss not in receipts and (loss in donors or (salvage and loss == center))
