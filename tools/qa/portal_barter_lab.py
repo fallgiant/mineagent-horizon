@@ -20,7 +20,8 @@ Supplied linked gates, tools, boots and (except chain/withdrawal) powder. No gol
 hint, generated loot or commands while playing. The empty control has no
 merchant. A real non-pearl reward is a trade, never an eye completion.
 MINEAGENT_QA_TPS opts into local fast-forward before handoff. Seconds
-remain wall time. Accelerated receipts use native inventory snapshot ticks;
+in telemetry remain wall time. --seconds caps both campaign game time and
+wall time. Accelerated receipts use native inventory snapshot ticks;
 a sampling gap invalidates the run even when a server statistic matches.
 """
 import argparse
@@ -330,6 +331,15 @@ def accelerated_timing(rows):
                 effectiveTPS=round(ticks/elapsed, 2), maxSampleGapTicks=maximum)
 
 
+def check_deadline(case, rows, budget):
+    # The native bot clock advances in game time when accelerated. Reaching
+    # its deadline can precede the independent wall timeout by several minutes.
+    if rows[-1]["phase"] == "timeout":
+        report("campaign_timeout", case=case, budgetSeconds=budget,
+               wallSeconds=rows[-1]["seconds"], **accelerated_timing(rows))
+        raise RuntimeError("Native campaign timeout")
+
+
 def verify(case, rows, transitions):
     timing = accelerated_timing(rows)
     if timing:
@@ -625,6 +635,7 @@ class Passage(Arrival):
                 bow.observe(row)
             rows.append(row)
             report("step", case=self.case, **row)
+            check_deadline(self.case, rows, seconds)
             if len(rows) == 1:
                 check(row["dim"] == OVER and mq.call("agent.campaign_start", stages=stages(self.case), seconds=seconds)["active"],
                       "Campaign refused")

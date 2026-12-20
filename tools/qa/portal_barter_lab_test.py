@@ -459,6 +459,16 @@ class FastForward(unittest.TestCase):
                 self.assertLessEqual(score["maxSampleGapTicks"], 28)
                 self.assertEqual(score["pickups"], normal["pickups"])
 
+    def test_game_deadline_is_terminal_even_before_wall_budget(self):
+        rows = self.fast(trace())
+        rows[-1]["phase"] = "timeout"
+        with patch.object(lab, "report") as report, self.assertRaisesRegex(RuntimeError, "Native campaign timeout"):
+            lab.check_deadline("west", rows, 17)
+        self.assertEqual(report.call_args.args[0], "campaign_timeout")
+        self.assertEqual(report.call_args.kwargs["effectiveTPS"], 100)
+        self.assertEqual(report.call_args.kwargs["budgetSeconds"], 17)
+        self.assertLess(report.call_args.kwargs["wallSeconds"], 17)
+
     def test_rejects_clock_gaps_or_inconsistent_speed(self):
         for change in [dict(speed=None), dict(speed=dict(rate=60, multiplier=3)),
                        dict(gameTick=None), dict(hostTick=126), dict(tick=124, gameTick=124)]:
