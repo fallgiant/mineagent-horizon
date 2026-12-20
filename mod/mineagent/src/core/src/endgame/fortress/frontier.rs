@@ -300,6 +300,11 @@ impl Coverage {
         if let Some(step) = self.revisit_deck(s, w, f) {
             return Some(step);
         }
+        // A distant isolated ledge can win the novelty ranking on every
+        // pass. Rotating the tie breaker alone never reaches a lower-ranked
+        // corridor. Defer only approaches we actually checked from nearby.
+        self.missed_frontiers
+            .retain(|&(_, _, tick)| s.tick.checked_sub(tick).is_some_and(|dt| dt < 800));
         let mut options = Vec::new();
         for i in 0..16 {
             let angle = i as f64 * std::f64::consts::TAU / 16.;
@@ -309,6 +314,13 @@ impl Coverage {
                 for y in [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, -8] {
                     let p = at.offset(0, y, 0);
                     if !dry(w, p) {
+                        continue;
+                    }
+                    if self
+                        .missed_frontiers
+                        .iter()
+                        .any(|&(from, to, _)| from.dist_sqr(f) <= 36 && to.dist_sqr(p) <= 16)
+                    {
                         continue;
                     }
                     let nearest = self.samples.iter().map(|q| q.dist_sqr(p)).min()?;
@@ -325,12 +337,19 @@ impl Coverage {
         }
         options.sort_unstable();
         for (_, _, target) in options.into_iter().rev().take(2) {
+            if probe.1.get() >= READ_LIMIT {
+                break;
+            }
             if let Some((stop, step)) = route(s, w, target) {
                 if stop != target {
                     self.pending = Some((stop, target, s.tick));
                 }
                 return Some((stop, step));
             }
+            if self.missed_frontiers.len() >= 16 {
+                self.missed_frontiers.pop_front();
+            }
+            self.missed_frontiers.push_back((f, target, s.tick));
         }
         None
     }
@@ -394,6 +413,34 @@ mod tests {
             let (dest, _) = policy.nether_coverage.escape(&s, &w, false, 2).unwrap();
             assert_eq!(dest, target);
             assert!(policy.nether_coverage.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn isolated_islands_do_not_permanently_starve_a_connected_corridor() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (mut s, mut w, mut coverage) = worn_lane(dx, dz);
+            let f = s.feet();
+            // Both fresh islands outrank the far end of the surveyed
+            // corridor. Neither has an onward route or even a second tile.
+            for k in [-24, 24] {
+                w.set(f.offset(k * dz, -1, k * dx), "netherrack");
+            }
+            assert!(coverage.escape(&s, &w, true, 1).is_none());
+            assert_eq!(coverage.missed_frontiers.len(), 2);
+            s.tick += 80;
+            let (stop, _) = coverage
+                .escape(&s, &w, true, 1)
+                .expect("try the next bearing");
+            assert_eq!(stop, f.offset(18 * dx, 0, 18 * dz));
+
+            // A failed probe is not permanent coverage. Terrain can change.
+            s.tick += 800;
+            for k in [-24, 24] {
+                w.set(f.offset(k * dz, -1, k * dx), "air");
+            }
+            assert!(coverage.escape(&s, &w, true, 1).is_some());
+            assert!(coverage.missed_frontiers.is_empty());
         }
     }
 

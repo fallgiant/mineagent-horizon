@@ -16,6 +16,7 @@ pub(super) struct Coverage {
     last: Option<BlockPos>,
     pending: Option<(BlockPos, BlockPos, u64)>,
     probe_tick: Option<u64>,
+    missed_frontiers: std::collections::VecDeque<(BlockPos, BlockPos, u64)>,
     retraced: u8,
     next_pocket: u64,
     pocket_phase: usize,
