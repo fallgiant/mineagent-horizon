@@ -289,3 +289,103 @@ fn inbound_alignment_expires_without_a_matching_boss_or_timely_landing() {
     c.observe(&s, &w);
     assert!(!c.within_window(&s, s.tick));
 }
+
+fn lateral_recoil() -> (Cycle, Snapshot, GridWorld, Json) {
+    let (mut c, mut s, mut w, stage) = north();
+    // Supplied iron run: second hit left less than half a millimeter
+    // of the player's width in the side and rear-diagonal fire cells.
+    s.pos = Vec3::new(0.2995535249617616, 62., 1.8208943336572403);
+    s.health = 19.;
+    c.uses = 2;
+    c.confirmed = 2;
+    c.placed = 2;
+    w.set(BlockPos::new(0, 62, 2), "air");
+    for x in [-1, 1] {
+        w.set(BlockPos::new(x, 62, 1), "fire");
+    }
+    w.set(BlockPos::new(-1, 62, 2), "fire");
+    (c, s, w, stage)
+}
+
+#[test]
+fn grazed_strip_realigns_before_rearming_and_verifying_the_third_hit() {
+    let (mut c, mut s, mut w, stage) = lateral_recoil();
+    let site = c.site.unwrap();
+    assert!(!site.clear_shift(&w, s.pos, site.mirror_target()));
+    assert!(c.inset_after_blast(&s, &w, site));
+    let prime = c.tick(&s, &w, &stage).unwrap();
+    assert!(prime.sneak && !prime.moving() && !prime.use_click);
+    s.sneaking = true;
+    s.tick += 1;
+    let pulse = c.tick(&s, &w, &stage).unwrap();
+    let dir = crate::geom::view_vector(pulse.yaw.unwrap(), 0.);
+    assert!(pulse.sneak && pulse.forward > 0. && !pulse.use_click);
+    assert!(dir.dot(site.tangent()) > 0.4 && dir.dot(site.outward()) > 0.8);
+
+    s.sneaking = false;
+    s.pos = site.inset_target();
+    s.tick += 8;
+    assert!(site.clear_shift(&w, s.pos, s.pos));
+    let align = c.tick(&s, &w, &stage).unwrap();
+    pick(&mut s, &w, align);
+    assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+    w.set(site.foot, "red_bed[facing=north,part=foot]");
+    w.set(site.head, "red_bed[facing=north,part=head]");
+    s.inventory[0] = None;
+    s.tick += 1;
+    c.observe(&s, &w);
+    let aim = c.tick(&s, &w, &stage).unwrap();
+    pick(&mut s, &w, aim);
+    s.tick += 3;
+    assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+    assert_eq!((c.placed, c.uses, c.confirmed), (3, 3, 2));
+    w.set(site.foot, "air");
+    w.set(site.head, "air");
+    for part in &mut s.entities {
+        part.health = Some(164.);
+    }
+    s.tick += 1;
+    c.observe(&s, &w);
+    assert_eq!((c.uses, c.confirmed), (3, 3));
+}
+
+#[test]
+fn lateral_fire_anticipates_recoil_but_never_crosses_an_unsafe_strip() {
+    let (c, mut s, w, _) = lateral_recoil();
+    let site = c.site.unwrap();
+    s.pos = site.mirror_target();
+    for phase in [3, 6, 7] {
+        s.dragon_phase = Some(phase);
+        assert!(site.clear_shift(&w, s.pos, site.inset_target()));
+        assert!(c.inset_after_blast(&s, &w, site));
+    }
+    for veto in [
+        "ceiling", "floor", "lava", "deep", "rear", "boss", "receipt", "expiry", "entity",
+    ] {
+        let (mut c, mut s, mut w, stage) = lateral_recoil();
+        let diagonal = BlockPos::new(-1, 62, 2);
+        match veto {
+            "ceiling" => w.set(diagonal.up(), "stone"),
+            "floor" => w.set(diagonal.down(), "air"),
+            "lava" => w.set(diagonal, "lava"),
+            "deep" => s.pos.x = 0.27,
+            "rear" => w.set(BlockPos::new(0, 62, 2), "fire"),
+            "boss" => c.boss = Some(321),
+            "receipt" => c.placed -= 1,
+            "expiry" => s.tick += 61,
+            _ => s.entities.push(EntityInfo {
+                alive: true,
+                width: 0.4,
+                height: 1.,
+                pos: site.inset_target(),
+                ..Default::default()
+            }),
+        }
+        assert!(!c.inset_after_blast(&s, &w, site), "{veto}");
+        assert!(
+            c.tick(&s, &w, &stage)
+                .is_none_or(|i| !i.moving() && !i.use_click),
+            "{veto}"
+        );
+    }
+}

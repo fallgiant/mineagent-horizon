@@ -74,10 +74,10 @@ impl Site {
     }
 
     fn clear_shift(self, w: &dyn BlockView, from: Vec3, to: Vec3) -> bool {
-        self.sweep(w, from, to, None)
+        self.sweep(w, from, to, |_| false)
     }
 
-    fn sweep(self, w: &dyn BlockView, from: Vec3, to: Vec3, occupied_fire: Option<BlockPos>) -> bool {
+    fn sweep(self, w: &dyn BlockView, from: Vec3, to: Vec3, occupied_fire: impl Fn(BlockPos) -> bool) -> bool {
         let lo = Vec3::new(
             from.x.min(to.x) - 0.3,
             self.stand.y as f64,
@@ -93,7 +93,7 @@ impl Site {
         (lo.x..=hi.x).all(|x| {
             (lo.z..=hi.z).all(|z| {
                 let p = BlockPos::new(x, self.stand.y, z);
-                (dry(w, p) || occupied_fire == Some(p))
+                (dry(w, p) || occupied_fire(p))
                     && w.block(p.down()).is_some_and(|b| b.id == "bedrock")
             })
         })
@@ -996,9 +996,8 @@ impl Cycle {
         None
     }
 
-    // This is not permission to cross fire. From an already occupied
-    // rear edge, motion may only reduce overlap on the same bedrock tile.
-    // Both clicks still require the entire swept box to be dry again.
+    // Motion may only reduce an existing overlap on the same bedrock
+    // tile. Both clicks still require the entire swept box to be dry.
     fn inset_after_blast(&self, s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
         let Some(old) = self.spent else {
             return false;
@@ -1052,17 +1051,43 @@ impl Cycle {
                 s.pos.z.max(target.z) + 0.3,
             ),
         );
-        (lateral.abs() <= 0.2 || paired && (0.2..=0.27).contains(&lateral))
-            && (-0.4..=0.).contains(&offset.dot(site.outward()))
-            && (s.pos.y - target.y).abs() <= 0.01
-            && site.sweep(w, s.pos, target, Some(rear))
-            && w.block(rear).is_some_and(|b| b.id == "fire")
-            && w.block(rear.up()).is_some_and(|b| b.is_air())
-            && w.block(rear.down()).is_some_and(|b| b.id == "bedrock")
-            && !s
-                .entities
-                .iter()
-                .any(|e| e.alive && e.aabb().intersects(&swept))
+        if !(-0.4..=0.).contains(&offset.dot(site.outward()))
+            || (s.pos.y - target.y).abs() > 0.01
+            || s.entities.iter().any(|e| e.alive && e.aabb().intersects(&swept))
+        {
+            return false;
+        }
+        let flame = |p: BlockPos| {
+            w.block(p).is_some_and(|b| b.id == "fire")
+                && w.block(p.up()).is_some_and(|b| b.is_air())
+                && w.block(p.down()).is_some_and(|b| b.id == "bedrock")
+        };
+        if flame(rear) {
+            return (lateral.abs() <= 0.2 || paired && (0.2..=0.27).contains(&lateral))
+                && site.sweep(w, s.pos, target, |p| p == rear);
+        }
+
+        // The mirror target has only 0.035 blocks of lateral clearance
+        // before aim error or recoil. Reserve the inset as soon as that
+        // edge ignites. If recoil already grazes it, both the side and
+        // rear diagonal can overlap the player's box. Only accept cells
+        // *already* touched and retreat from the strip, never along it.
+        let side = site.stand.offset(-tangent.x as i32, 0, -tangent.z as i32);
+        let diagonal = rear.offset(-tangent.x as i32, 0, -tangent.z as i32);
+        if self.placed != self.confirmed + u32::from(next_placed)
+            || !(-0.22..=0.27).contains(&lateral)
+            || !flame(side) || !dry(w, rear)
+        {
+            return false;
+        }
+        let occupied = Aabb::entity(s.pos, 0.6, 1.8);
+        site.sweep(w, s.pos, target, |p| {
+            self.placing.is_none() && lateral <= -0.2
+                && (p == side || p == diagonal) && flame(p)
+                && occupied.intersects(&Aabb::block(p))
+                && target.sub(s.pos).dot(tangent) > 0.08
+                && target.sub(s.pos).dot(site.outward()) >= 0.
+        })
     }
 
     // A confirmed blast may leave fire at either end of the bed. Horizon's
@@ -1839,8 +1864,9 @@ impl Cycle {
                 return Some(hold());
             }
             let tolerance = if inset { 0.022 } else if mirror { 0.033 } else { 0.038 };
-            let escaping_rear = inset && offset.dot(outward) > 0.025 && self.placing.is_none();
-            if mirror && !escaping_rear && !site.clear_shift(w, s.pos, target) {
+            let escaping_fire = inset && self.placing.is_none() && offset.length() > tolerance
+                && (offset.dot(outward) > 0.025 || offset.dot(site.tangent()) > 0.08);
+            if mirror && !escaping_fire && !site.clear_shift(w, s.pos, target) {
                 self.stop("blocked_corner_shift");
                 return None;
             }
@@ -1854,7 +1880,7 @@ impl Cycle {
                 // A first simultaneous sneak + forward input can still
                 // coast a full walking step. Establish sneak on a separate
                 // tick before a fine pulse, then coast to rest and recheck.
-                if (escaping_rear || offset.length() < 0.22) && !primed {
+                if (escaping_fire || offset.length() < 0.22) && !primed {
                     self.fine_prep = Some(s.tick);
                     return Some(Controls {
                         yaw: Some(yaw),
