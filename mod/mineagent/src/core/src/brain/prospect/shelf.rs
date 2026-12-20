@@ -224,6 +224,29 @@ pub(in crate::brain) fn route(
     avoid: &[BlockPos],
     mineral: Mineral,
 ) -> Option<Vec<Move>> {
+    search(s, w, recent, avoid, mineral, None)
+}
+
+// A resumed survey may have no history at an old fork. Only cross it
+// towards a continuous mass of natural rock reaching below the old roof.
+pub(in crate::brain) fn across_roof(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    recent: &[BlockPos],
+    avoid: &[BlockPos],
+    roof: BlockPos,
+) -> Option<Vec<Move>> {
+    search(s, w, recent, avoid, Mineral::Iron, Some(roof))
+}
+
+fn search(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    recent: &[BlockPos],
+    avoid: &[BlockPos],
+    mineral: Mineral,
+    roof: Option<BlockPos>,
+) -> Option<Vec<Move>> {
     let depth: i32 = match mineral {
         Mineral::Iron => 18,
         Mineral::Diamond => -52,
@@ -272,6 +295,42 @@ pub(in crate::brain) fn route(
     let cost = |b: &crate::blocks::BlockInfo| inventory::best_break_ticks(s, b);
     let mut ctx = PathContext::new(w, &cost);
     ctx.allow_water = false;
+    let mut seams = Vec::new();
+    if let Some(start) = roof {
+        if !(2..=10).contains(&(f.y - start.y)) || !w.block(start.down().down())?.is_air() {
+            return None;
+        }
+        for x in -8i32..=8 {
+            let radius = 8 - x.abs();
+            for z in -radius..=radius {
+                let dest = f.offset(x, 0, z);
+                if dest.dist_sqr(f) < 9 || avoid.contains(&dest) {
+                    continue;
+                }
+                if (start.y - 2..=f.y - 2).all(|y| {
+                    let p = BlockPos::new(dest.x, y, dest.z);
+                    base(w, p)
+                        && w.block(p).is_some_and(|b| {
+                            matches!(
+                                b.id.as_str(),
+                                "stone"
+                                    | "deepslate"
+                                    | "granite"
+                                    | "andesite"
+                                    | "diorite"
+                                    | "tuff"
+                                    | "calcite"
+                            )
+                        })
+                }) {
+                    seams.push(dest);
+                }
+            }
+        }
+        if seams.is_empty() {
+            return None;
+        }
+    }
     let mut queue = BinaryHeap::from([Reverse((0u32, 0usize, f))]);
     let mut paths: Vec<Vec<Move>> = vec![vec![]];
     let mut seen = HashSet::new();
@@ -288,6 +347,10 @@ pub(in crate::brain) fn route(
         for (dx, dz) in AXES {
             let q = at.offset(dx, 0, dz);
             if seen.contains(&q)
+                || !seams.is_empty()
+                    && !seams.iter().any(|p| {
+                        (p.x - q.x).abs() + (p.z - q.z).abs() <= 7 - paths[index].len() as i32
+                    })
                 || avoid.contains(&q)
                 || recent.contains(&q)
                 || return_riser(w, at, dx, dz, recent)
@@ -295,7 +358,8 @@ pub(in crate::brain) fn route(
             {
                 continue;
             }
-            if recent.iter().all(|p| *p == f || p.dist_sqr(q.down()) > 4)
+            if (seams.is_empty() || seams.contains(&q))
+                && recent.iter().all(|p| *p == f || p.dist_sqr(q.down()) > 4)
                 && let Some(m) = edge(s, &ctx, at, q.down())
             {
                 let score = ticks + m.cost.ceil() as u32;

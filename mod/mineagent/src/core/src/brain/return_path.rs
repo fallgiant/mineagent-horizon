@@ -645,7 +645,7 @@ fn fork(w: &dyn BlockView, p: BlockPos) -> bool {
 // connect two flights, but are never survey destinations. Never descend
 // into a sibling shaft. The visited set also bounds flat landing loops.
 pub(super) fn branch_ascent(s: &Snapshot, w: &dyn BlockView, recent: &[BlockPos]) -> Option<Vec<Move>> {
-    ascend_to(s, w, |prefix| {
+    ascend_to(s, w, false, |prefix| {
         let to = prefix.last()?.to;
         recent.iter().all(|p| p.dist_sqr(to) > 4).then(Vec::new)
     })
@@ -661,9 +661,12 @@ pub(super) fn shelf_branch(
 ) -> Option<Vec<Move>> {
     use crate::brain::prospect::shelf;
     let mut probes = 0;
-    ascend_to(s, w, |prefix| {
+    let thin_roof = mineral == shelf::Mineral::Iron
+        && w.block(s.feet().down().down()).is_some_and(|b| b.is_air());
+    ascend_to(s, w, thin_roof, |prefix| {
         let at = prefix.last()?.to;
-        if probes >= 3 || !recent.iter().any(|p| p.dist_sqr(at) <= 4)
+        let spent = recent.iter().any(|p| p.dist_sqr(at) <= 4);
+        if probes >= 3 || !spent && !thin_roof
             || avoid.iter().any(|q| q.x == prefix[0].to.x && q.z == prefix[0].to.z)
             || prefix.iter().any(|m| exposed(s, w, m.to)
                 || dry_step(s, w, m.to, m.from, if m.kind == MoveKind::Ascend {
@@ -677,12 +680,27 @@ pub(super) fn shelf_branch(
         probes += 1;
         // A riser or old shaft can lie above the survey plane. Project
         // the exclusions onto that plane so no cut can remove its support.
-        let blocked: Vec<_> = prefix.iter().map(|m| &m.from)
+        let mut blocked: Vec<_> = prefix.iter().map(|m| &m.from)
             .chain(recent).chain(avoid)
             .map(|q| BlockPos::new(q.x, at.y, q.z)).collect();
         let mut arrival = s.clone();
         arrival.pos = at.bottom_center();
-        let branch = shelf::route(&arrival, w, recent, &blocked, mineral)?;
+        let branch = if thin_roof && (!spent || prefix.iter().any(|m| fork(w, m.to) || fork(w, m.from))) {
+            // The fork is safe to cross on a pinned reversible walk, never
+            // a destination by itself. Don't drill into a sibling staircase.
+            for from in prefix.iter().map(|m| m.to).chain([s.feet()]) {
+                for (x,z) in [(1,0),(-1,0),(0,1),(0,-1)] {
+                    let side = from.offset(x,-1,z);
+                    if tread(w, side) && clear(w, side.up().up()) {
+                        blocked.push(BlockPos::new(side.x, at.y, side.z));
+                    }
+                }
+            }
+            if prefix.iter().any(|m| !shelf::retain(s,w,m,mineral)) { return None; }
+            shelf::across_roof(&arrival, w, recent, &blocked, s.feet())?
+        } else {
+            shelf::route(&arrival, w, recent, &blocked, mineral)?
+        };
         let end = branch.last()?;
         (end.kind == MoveKind::Descend && !end.breaks.is_empty()
             && end.to.y > s.feet().y).then_some(branch)
@@ -690,7 +708,7 @@ pub(super) fn shelf_branch(
 }
 
 fn ascend_to(
-    s: &Snapshot, w: &dyn BlockView,
+    s: &Snapshot, w: &dyn BlockView, cross_forks: bool,
     mut continuation: impl FnMut(&[Move]) -> Option<Vec<Move>>,
 ) -> Option<Vec<Move>> {
     let start = s.feet();
@@ -713,7 +731,7 @@ fn ascend_to(
                 let mut moves = prefix.clone();
                 moves.push(step);
                 if dy == 1 && to.y >= start.y + 2
-                    && !fork(w, to) && !fork(w, from)
+                    && (cross_forks || !fork(w, to) && !fork(w, from))
                     && let Some(branch) = continuation(&moves)
                 {
                     moves.extend(branch);
@@ -764,6 +782,81 @@ mod tests {
             record(&mut path, &mut s, &w, p);
         }
         (w, s, path, cells)
+    }
+
+    #[test]
+    fn resumed_iron_scout_crosses_a_fork_only_to_a_thick_supported_column() {
+        use crate::brain::prospect::shelf::{self, Mineral};
+        // Cropped roof survey, rotated around the last standing cell.
+        // Its two lower stairs share one landing. The only solid column
+        // reaching below the unsupported roof is across an upper gallery.
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let f = BlockPos::new(-12, 84, 9);
+            let at = |x,y,z| f.offset(x*dx - z*dz, y, x*dz + z*dx);
+            let mut w = GridWorld::flat();
+            for (y,layer) in [
+                ".......... #......... #......... #......... #......... .....v.... ..........",
+                "#......... #.....#### ##...##### ##...##### ##...####. ##...vv... ###.......",
+                "##..###### ##..###### ##.######. ##.###.### #######.## ########## #########.",
+                "########## #####.###. ##.######. ######..## #######.## ########## ##########",
+                "#########. #####..##. #######.#. ######..## #######.## ########## ##########",
+                "#########. #####...#. #######.#G #######.#G ########## ########## ##########",
+                "#######.#. ######..#G #######.GG ########GG #########G ########## #########d",
+                "#######.#G #######.GG ########GG ########GG #########G ########## ########dd",
+            ].iter().enumerate() {
+                for (z,row) in layer.split_whitespace().enumerate() {
+                    for (x,cell) in row.bytes().enumerate() {
+                        let block = match cell {
+                            b'.'=>"air", b'#'=>"stone", b'v'=>"vine", b'G'=>"granite",
+                            b'd'=>"dirt", _=>unreachable!(),
+                        };
+                        w.set(at(x as i32-7,y as i32-2,z as i32-4),block);
+                    }
+                }
+            }
+            let mut sim = Sim::new(w.clone(),f.bottom_center());
+            sim.give(0,"stone_pickaxe",1);
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            let pick = s.inventory[0].as_mut().unwrap();
+            pick.damage = pick.max_damage - 51;
+            assert!(fork(&w,at(0,1,-1)));
+            assert!(branch_ascent(&s,&w,&[f]).is_none());
+            assert!(shelf::route(&s,&w,&[f],&[],Mineral::Iron).is_none());
+            let exit = |s:&Snapshot,w:&GridWorld| shelf_branch(Mineral::Iron,s,w,&[f],&[]);
+            let route = exit(&s,&w).expect("branch from a cold start");
+            let end = route.last().unwrap();
+            assert_eq!(end.kind, MoveKind::Descend);
+            assert!(end.to.y > f.y && !end.breaks.is_empty());
+            assert_eq!((end.to.x-f.x)*dx + (end.to.z-f.z)*dz, -7);
+            assert!(shelf_branch(Mineral::Iron,&s,&w,&[f],&[route[0].to]).is_none());
+            assert!(shelf_branch(Mineral::Diamond,&s,&w,&[f],&[]).is_none());
+            let mut hollow = w.clone();
+            for z in -3..=0 { hollow.set(at(-7,-2,z),"air"); }
+            assert!(exit(&s,&hollow).is_none());
+            for (cell,id) in [(f.up().up(),"stone"),(at(0,1,-1),"water"),(at(0,0,-1),"gravel")] {
+                let mut bad = w.clone();
+                bad.set(cell,id);
+                assert!(exit(&s,&bad).is_none());
+            }
+            let mut poor = s.clone();
+            let pick = poor.inventory[0].as_mut().unwrap();
+            pick.damage = pick.max_damage - 5;
+            assert!(exit(&poor,&w).is_none());
+            let mut supports = vec![f.down(),at(-1,-1,-1)];
+            for m in route {
+                assert_eq!(s.feet(),m.from);
+                assert!(shelf::retain(&s,&w,&m,Mineral::Iron));
+                if m.kind == MoveKind::Ascend { assert!(still_safe(&s,&w,&m)); }
+                assert!(m.place.is_none() && !m.sprint);
+                for p in m.breaks {
+                    assert!(!supports.contains(&p));
+                    w.set(p,"air");
+                }
+                supports.push(m.to.down());
+                s.pos = m.to.bottom_center();
+            }
+        }
     }
 
     #[test]
