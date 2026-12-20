@@ -4058,17 +4058,17 @@ impl Brain {
             } else if seek_lake && !ids.contains(&"gravel") && c.stationary_surveys < 2
                 && let Some(p) = c.speedcast.approach_bank(s,w)
             {
-                // The survey can start while descending and hand off after
-                // landing. Stop on a verified bucket ray instead of walking
-                // away. The next mission still has to confirm the source.
-                if p == s.feet() && ids.as_slice() == ["water"] {
-                    c.phase = "settling_at_bank";
-                    c.last.set("strategy", "settle_for_water");
-                    c.next = s.millis + 250;
-                    return;
-                }
                 goal = Goal::Block(p);
                 strategy = "approach_bank";
+            } else if seek_lake && ids.as_slice() == ["water"] && c.stationary_surveys < 2
+                && c.speedcast.at_water_bank(s)
+            {
+                // The scout can be planned while descending and handed off
+                // after landing. Replan on the live ray before walking away.
+                c.phase = "settling_at_bank";
+                c.last.set("strategy", "settle_for_water");
+                c.next = s.millis + 250;
+                return;
             } else if bank_search && !food_search && exit.is_none() && c.stationary_surveys < 2
                 && ids.len()==1 && let Some(moves) = c.forage.bank_route(s,w,ids[0])
                 && let Some(last) = moves.last()
@@ -7369,6 +7369,7 @@ mod tests {
         let stage = goal("credits").with("freshWorld", true);
         start(&mut b,&s,&w,stage.clone());
         let mut c = b.campaign.take().unwrap();
+        c.last = Json::obj();
         let hint = Json::obj().with("kind","scout").with("seekLake",true).with("lookFor",vec!["water"]);
         b.scout(&mut c, &s, &w, &stage, &hint);
         assert_eq!(c.last.s("strategy"),Some("settle_for_water"),"{}",c.last);

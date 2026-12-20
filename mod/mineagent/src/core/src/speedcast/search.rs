@@ -308,6 +308,7 @@ pub(super) struct Memory {
     lake_sample: Option<(u64, BlockPos, bool)>,
     limited_cast: Option<(u64, BlockPos)>,
     water: Totals,
+    water_stop: Option<(u64, BlockPos)>,
     old_lanes: Lanes,
     sightings: VecDeque<Sighting>,
     glanced: Option<(BlockPos, u64)>,
@@ -850,7 +851,12 @@ impl Speedcast {
             (t == s.tick && p == s.feet()).then_some(empty))
     }
 
+    pub(crate) fn at_water_bank(&self, s: &Snapshot) -> bool {
+        self.survey.water_stop == Some((s.tick, s.feet()))
+    }
+
     pub(crate) fn approach_bank(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<BlockPos> {
+        self.survey.water_stop = None;
         self.survey.lake_sample = None;
         self.survey.limited_cast = None;
         let water = s.count("water_bucket") == 0;
@@ -899,7 +905,11 @@ impl Speedcast {
             if limited { memory.limited_cast = Some((s.tick, s.feet())); }
         }
         // A stationary water preview is a request to settle, not a failed walk.
-        memory.last = Some((s.feet(), s.tick, water, route.filter(|r| r.0 != s.feet()).map(|r| r.0)));
+        if water && route.is_some_and(|r| r.0 == s.feet()) {
+            memory.water_stop = Some((s.tick, s.feet()));
+        }
+        let route = route.filter(|r| r.0 != s.feet());
+        memory.last = Some((s.feet(), s.tick, water, route.map(|r| r.0)));
         route.map(|r| r.1)
     }
 }
@@ -3235,9 +3245,12 @@ mod tests {
             pond(&mut sim.world, d, 1, "water");
             let mut s = sim.snapshot();
             let mut policy = Speedcast::default();
-            assert_eq!(policy.approach_bank(&s, &sim.world), Some(s.feet()));
+            assert_eq!(policy.approach_bank(&s, &sim.world), None);
+            assert!(policy.at_water_bank(&s));
             assert_eq!(policy.water_report().s("outcome"), Some("at_bank"));
             assert_eq!(policy.survey_mining_bank(&s, &sim.world, false), None);
+            s.tick += 1;
+            assert!(!policy.at_water_bank(&s));
             s.block_reach = 0.5;
             let mut short = Speedcast::default();
             assert_eq!(short.approach_bank(&s, &sim.world), None);
