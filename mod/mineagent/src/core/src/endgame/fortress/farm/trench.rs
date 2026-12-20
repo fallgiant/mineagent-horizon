@@ -90,9 +90,43 @@ fn eligible(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
         && over_lava(w, e)
 }
 
+fn wounded(e: &EntityInfo) -> bool {
+    e.health.is_some_and(|hp| hp > 0. && hp < 20.)
+}
+
+// A damaged blaze may drift along the trench past the end of a bridge.
+// A natural bank is eligible only as a short, unbroken extension of the
+// deck. Recheck this return path every time the combat order is validated.
+fn bank(w: &dyn BlockView, p: BlockPos, e: &EntityInfo) -> bool {
+    if deck(w, p) {
+        return true;
+    }
+    if !wounded(e) {
+        return false;
+    }
+    for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        for d in 0..=4 {
+            let q = p.offset(x * d, 0, z * d);
+            if !apron(w, q) {
+                break;
+            }
+            if d > 0 && deck(w, q) {
+                return true;
+            }
+            if !w
+                .block(q.down())
+                .is_some_and(|b| matches!(b.id.as_str(), "netherrack" | "basalt" | "blackstone"))
+            {
+                break;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn stationary(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
     eligible(s, w, e)
-        && deck(w, s.feet())
+        && bank(w, s.feet(), e)
         && apron(w, s.feet())
         && e.pos.sub(s.pos).horizontal_length() <= 3.1
         && sight(w, s.eye(), e.eye(), None)
@@ -106,7 +140,6 @@ impl Farm {
         skip: Option<&str>,
     ) -> Option<Step> {
         if !self.screen_only
-            || skip == Some(self.uuid.as_str())
             || self.bank_orders >= 2
             || !s
                 .tick
@@ -134,7 +167,18 @@ impl Farm {
         {
             return None;
         }
-        if stationary(s, w, e) {
+        // Permit one dry approach in the 24–30s window after first
+        // engagement. The separate attack cooldown survives the walk.
+        let cooling = skip == Some(self.uuid.as_str());
+        if cooling {
+            if !wounded(e) || !(480..=600).contains(&s.tick.checked_sub(self.engaged)?) {
+                return None;
+            }
+            if self.bank_walks > 0 || e.pos.distance_sqr(s.pos) < 144. {
+                return (self.bank_walks > 0 && stationary(s, w, e)).then(observe);
+            }
+        }
+        if !cooling && stationary(s, w, e) {
             let mut action = fight(s, "blaze", Some(&e.uuid), None)?;
             action
                 .1
@@ -163,8 +207,8 @@ impl Farm {
                 let gap = e.aabb().distance_sqr(eye);
                 if gap > (reach - 0.18).powi(2)
                     || p.dist_sqr(feet) > 18 * 18
-                    || !deck(w, p)
                     || !apron(w, p)
+                    || !bank(w, p, e)
                     || !sight(w, eye, e.eye(), None)
                 {
                     continue;
@@ -290,6 +334,52 @@ mod tests {
         let stop = b.tick(&s, &w);
         assert!(!stop.attack_click && !stop.moving());
         assert!(b.combat.order.is_none());
+    }
+
+    #[test]
+    fn wounded_drifter_can_stage_on_connected_netherrack_but_not_attack_during_cooldown() {
+        let (mut s, mut w, mut farm) = approach();
+        for x in 1..=6 {
+            for z in 1..=5 {
+                w.set(BlockPos::new(x, 63, z), "netherrack");
+            }
+        }
+        s.pos = Vec3::new(5.28, 64., -13.5);
+        s.entities[0].pos = Vec3::new(0.22, 63., 3.32);
+        s.entities[0].health = Some(12.);
+        s.tick = farm.engaged + 479;
+        assert!(farm.trench(&s, &w, Some("41")).is_none());
+        s.tick = farm.engaged + 540;
+        let (tool, args) = farm.trench(&s, &w, Some("41")).expect("dry side walk");
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(args.b("allowPlace"), Some(false));
+        assert_eq!(args.b("allowBreak"), Some(false));
+        let p = BlockPos::new(
+            args.i("x").unwrap() as i32,
+            args.i("y").unwrap() as i32,
+            args.i("z").unwrap() as i32,
+        );
+        assert!(!deck(&w, p));
+        s.pos = p.bottom_center();
+        s.tick += 50;
+        assert_eq!(farm.trench(&s, &w, Some("41")).unwrap().0, "game.get_state");
+        s.tick += 20;
+        let (tool, args) = farm.trench(&s, &w, None).unwrap();
+        assert_eq!(tool, "combat.start_entity");
+        assert!(args.s("requestId").unwrap().starts_with(BANK));
+        for hp in [None, Some(20.), Some(0.)] {
+            s.entities[0].health = hp;
+            assert!(!stationary(&s, &w, &s.entities[0]));
+        }
+        s.entities[0].health = Some(12.);
+        // The apron stays dry, but no masonry remains within four blocks.
+        for x in 1..=6 {
+            for z in -4..=0 {
+                w.set(BlockPos::new(x, 63, z), "netherrack");
+            }
+        }
+        assert!(apron(&w, p));
+        assert!(!stationary(&s, &w, &s.entities[0]));
     }
 
     #[test]
