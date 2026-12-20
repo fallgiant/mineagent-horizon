@@ -471,7 +471,8 @@ mod tests {
     fn supported_cage_has_an_adjacent_pickup_route_before_and_after_the_shot() {
         for (dx, dz) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
             let (mut s, mut w) = field();
-            let pos = |x, z| s.feet().offset(dx * z + dz * x, 0, dz * z - dx * x);
+            let feet = s.feet();
+            let pos = |x, z| feet.offset(dx * z + dz * x, 0, dz * z - dx * x);
             let base = pos(-2, 11);
             for x in -6..=6 {
                 for z in 2..=15 {
