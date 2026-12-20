@@ -11,6 +11,8 @@
 * [Two-deep lava](results/dec20/lava-v229.jsonl) on the same build used one support block, mined and collected one obsidian, recovered water and took no damage. This verifies one pickup on a prepared bank. A full portal requires additional steps.
 * [Supplied End](results/dec20/end-mixed-v220.jsonl) on build 220 reached credits in 190.01 wall seconds at 99.99 TPS. One bed dealt 19.99 damage before the bot switched to crystal removal and conventional combat. The input sequence stayed at 37, and the save recorded both the kill and credits. A subsequent cycle-only trial on build 229 dealt 32.76 damage with one bed and missed the cycle.
 
+The [eleven supplied End reports](results/dec20/cycles-13-23.jsonl) cover runs 13 through 23 in order across successive development builds. Trial 1 is the mixed victory above. None of the ten subsequent cycle tests demonstrated a one-cycle kill. Trial 11 recorded three bed hits for 120.591 damage. Earlier bow use disqualified the attempt, and the controller later stopped after detecting an unsafe position.
+
 The lab requests 200 TPS for fresh trials and 100 TPS for focused replays and fixtures. The client confirms simulation speed before handoff. Actual throughput varies with load. Trial clocks, inventory checks, the input audit and saved-world checks remain separate. Development builds use the isolated test selector.
 
 ## Installed fleet
