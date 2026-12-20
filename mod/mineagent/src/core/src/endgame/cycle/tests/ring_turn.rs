@@ -210,28 +210,71 @@ fn clear_turn_after_two_verified_hits_stays_in_cycle_despite_recent_damage() {
                 ..Default::default()
             };
             let start = s.tick;
-            loop {
+            let mut last_pop = None;
+            // Replay ground drag until the new approach produces a real
+            // crosshair pick. A removed bed without a health receipt does
+            // not count, nor can the next hit bypass damage cooldown.
+            while policy.cycle.confirmed < 4 {
+                let age = s.tick - start;
+                if age >= 41 {
+                    s.dragon_phase = Some(5);
+                }
+                assert!(
+                    age < 58,
+                    "{x} {z} {side} {:?} {:?}",
+                    policy.cycle.status,
+                    s.pos
+                );
                 let input = policy
                     .cycle_tick(&s, &w, &stage)
                     .expect("direct covered turn");
-                assert!(!input.jump && !input.sprint && !input.use_click);
-                assert!(policy.cycle.turn_step.is_none());
+                assert!(!input.jump && !input.sprint && policy.cycle.turn_step.is_none());
+                if input.use_click {
+                    assert_eq!(policy.cycle.site.unwrap().foot, to.foot);
+                    if policy.cycle.waiting {
+                        assert!(to.matches(&w, "minecraft:red_bed"));
+                        assert!(to.survivable(&s));
+                        if let Some(t) = last_pop {
+                            assert!(s.tick - t >= 11);
+                        } else {
+                            assert!(age < 41);
+                        }
+                        last_pop = Some(s.tick);
+                        w.set(to.foot, "air");
+                        w.set(to.head, "air");
+                    } else {
+                        assert!(policy.cycle.placing.is_some() && to.clear(&w));
+                        s.inventory[s.selected as usize] = None;
+                        w.set(to.foot, &format!("red_bed[facing={},part=foot]", to.facing));
+                        w.set(to.head, &format!("red_bed[facing={},part=head]", to.facing));
+                    }
+                }
+                if let Some(slot) = input.select {
+                    s.selected = slot;
+                }
+                let speed = if input.sneak { 0.098 * 0.3 } else { 0.098 };
                 let impulse = crate::geom::view_vector(input.yaw.unwrap_or(0.), 0.)
-                    .scale(0.098 * input.forward as f64);
+                    .scale(speed * input.forward as f64);
                 let velocity = s.vel.add(impulse);
                 let p = s.pos.add(velocity);
                 assert!(to.clear_shift(&w, s.pos, p));
                 s.pos = p;
                 s.vel = velocity.scale(0.546);
-                s.tick += 1;
-                policy.cycle.observe(&s, &w);
-                assert!(s.tick - start <= 26);
-                if policy.cycle.ring.is_none() {
-                    break;
+                s.sneaking = input.sneak;
+                if input.yaw.is_some() && input.pitch.is_some() {
+                    pick(&mut s, &w, input);
+                } else {
+                    s.crosshair = None;
                 }
+                s.tick += 1;
+                if last_pop.is_some_and(|t| s.tick - t == 2) {
+                    for part in &mut s.entities {
+                        part.health = Some(part.health.unwrap() - 20.);
+                    }
+                }
+                policy.cycle.observe(&s, &w);
             }
-            assert_eq!(policy.cycle.site.unwrap().foot, to.foot);
-            assert_eq!(policy.cycle.confirmed, 2);
+            assert_eq!((policy.cycle.uses, policy.cycle.turns), (4, 1));
             assert!(policy.arena_hurt.is_some());
         }
     }
