@@ -997,7 +997,39 @@ impl Cycle {
     // at the head. Reuse only a recent hit by this same boss at this exact
     // corner while its jaw is still in range. Otherwise keep the mirror route.
     fn reclaim_corner(&self, s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
-        opportunity(s, site, false) && self.clear_spent_corner(s, w, site)
+        self.clear_spent_corner(s, w, site)
+            && (opportunity(s, site, false) || self.closing_return(s, site))
+    }
+
+    // A spent foot can ignite while the jaw is still sweeping toward it.
+    // Mirroring took about twenty ticks of the remaining pass in the mixed
+    // iron trial. Treat fire like the cleared bed only when a tracked part
+    // can remain in range for the actual receipt + cooldown window. This
+    // forecasts placement only. The live click still requires opportunity().
+    fn closing_return(&self, s: &Snapshot, site: Site) -> bool {
+        let Some(age) = s.tick.checked_sub(self.use_tick) else { return false };
+        if !(1..=10).contains(&age) || self.pre != 1 || self.confirmed != 1
+            || self.perched || self.window_ended || self.shifts != 0
+            || s.dragon_phase != Some(3) || s.health < 16.
+            || !opportunity(s, site, true)
+        {
+            return false;
+        }
+        let Some((h, n)) = parts(s) else { return false };
+        // Never extrapolate ten ticks across a turning pass. During the
+        // initial placement lock only hold the aim on a near closing jaw.
+        let until = (11 - age).clamp(4, 7);
+        if self.boss != Some(h.id) || h.health != n.health
+            || !self.within_window(s, s.tick.saturating_add(until + 1))
+            || hazard(s, s.pos, (until + 1) as f64).is_some()
+        {
+            return false;
+        }
+        let center = site.head.center();
+        [h, n].into_iter().any(|e| {
+            let at = |t: u64| e.pos.add(e.vel.scale(t as f64)).distance(center);
+            e.vel.y < 0. && at(0) <= 6. && at(until) <= 4.2 && at(until + 1) <= at(until)
+        })
     }
 
     fn clear_spent_corner(&self, s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
@@ -2839,6 +2871,95 @@ mod tests {
         s.tick += 13;
         c.observe(&s, &w);
         assert_eq!(c.status, Some("lost_bed_receipt"));
+    }
+
+    #[test]
+    fn closing_jaw_can_rearm_a_burning_corner_before_cooldown_but_never_pop_early() {
+        let (mut s, _, stage) = fixture();
+        let mut w = podium();
+        let site = Site {
+            stand: BlockPos::new(1, 62, 0),
+            foot: BlockPos::new(-2, 63, 2),
+            head: BlockPos::new(-3, 63, 2),
+            facing: "west",
+        };
+        s.pos = site.target();
+        s.tick = 2397;
+        w.set(site.foot, "fire");
+        let mut c = Cycle {
+            lab: true, site: Some(site), spent: Some(site), uses: 1, confirmed: 1,
+            pre: 1, use_tick: 2391, boss: Some(100), phase: Some(3),
+            after: Some(180.), descent: Some(2094), ..Default::default()
+        };
+        for (i,e) in s.entities.iter_mut().enumerate() {
+            e.pos = site.head.center().add(Vec3::new(2.8 + i as f64, 4., 1.1));
+            e.vel = Vec3::new(-0.35, -0.10, -0.08);
+            e.health = Some(180.);
+        }
+        assert!(!opportunity(&s, site, false));
+        assert!(c.reclaim_corner(&s, &w, site));
+        s.tick = c.use_tick + 3;
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        assert_eq!(c.shifts, 0);
+        s.tick = c.use_tick + 6;
+        assert!(c.alternate(&s, &w, site).is_some());
+        let aim = c.tick(&s, &w, &stage).unwrap();
+        assert!(!aim.use_click);
+        s.pitch = aim.pitch.unwrap();
+        s.yaw = aim.yaw.unwrap();
+        s.crosshair = Some(Crosshair::Block { pos: site.foot, face: interact::UP });
+        s.tick += 1;
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        assert_eq!((c.shifts, c.corner_replacements, c.uses), (0, 1, 1));
+        w.set(site.foot, "red_bed[facing=west,part=foot]");
+        w.set(site.head, "red_bed[facing=west,part=head]");
+        s.inventory[0] = None;
+        s.tick += 1;
+        c.observe(&s, &w);
+        s.tick = c.use_tick + 11;
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        for e in &mut s.entities {
+            e.pos = e.pos.add(e.vel.scale(5.));
+        }
+        s.tick += 1;
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        assert_eq!((c.uses, c.confirmed), (2, 1));
+    }
+
+    #[test]
+    fn return_forecast_rejects_transient_passes_and_tracking_loss() {
+        let (mut s, _, _) = fixture();
+        let site = Site {
+            stand: BlockPos::new(1, 62, 0),
+            foot: BlockPos::new(-2, 63, 2),
+            head: BlockPos::new(-3, 63, 2),
+            facing: "west",
+        };
+        let mut c = Cycle {
+            pre: 1, confirmed: 1, boss: Some(100), use_tick: s.tick - 6,
+            ..Default::default()
+        };
+        for (i, e) in s.entities.iter_mut().enumerate() {
+            e.pos = site.head.center().add(Vec3::new(3. + i as f64, 4., 1.));
+            e.vel = Vec3::new(-0.3, -0.1, -0.1);
+        }
+        assert!(c.closing_return(&s, site));
+        for vel in [Vec3::ZERO, Vec3::new(0.3,-0.1,0.), Vec3::new(-1.5,-0.1,0.)] {
+            for e in &mut s.entities { e.vel = vel; }
+            assert!(!c.closing_return(&s, site));
+        }
+        for e in &mut s.entities { e.vel = Vec3::new(-0.3,-0.1,-0.1); }
+        c.perched = true;
+        assert!(!c.closing_return(&s, site));
+        c.perched = false;
+        c.boss = Some(103);
+        assert!(!c.closing_return(&s, site));
+        c.boss = Some(100);
+        s.tick += 5;
+        assert!(!c.closing_return(&s, site));
+        s.tick -= 5;
+        s.entities.pop();
+        assert!(!c.closing_return(&s, site));
     }
 
     #[test]
