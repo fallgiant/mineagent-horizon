@@ -1411,8 +1411,12 @@ impl Brain {
                 } else if c.last.b("gravelLift") == Some(true) {
                     !vertical::retain_gravel_exit(s, w, &self.nav.moves)
                 } else if c.last.s("strategy") == Some("shelf_descent") {
-                    self.nav.moves.iter().skip(self.nav.index).take(2)
-                        .any(|m| !super::prospect::shelf::retain(s,w,m,if c.last.b("diamondShelf")==Some(true) { Mineral::Diamond } else if c.last.b("ironShelf")==Some(true) { Mineral::Iron } else { Mineral::Obsidian }))
+                    let mineral = if c.last.b("diamondShelf")==Some(true) { Mineral::Diamond }
+                        else if c.last.b("ironShelf")==Some(true) { Mineral::Iron }
+                        else { Mineral::Obsidian };
+                    self.nav.moves.iter().skip(self.nav.index).take(2).any(|m|
+                        m.kind == crate::path::MoveKind::Ascend && !return_path::still_safe(s,w,m)
+                        || !super::prospect::shelf::retain(s,w,m,mineral))
                 } else if c.last.s("strategy") == Some("shaft_down") {
                     // The executor may advance over the completed move and
                     // issue the next swing on this very landing tick.
@@ -4320,9 +4324,19 @@ impl Brain {
             && (diamond_scout || ids.contains(&"obsidian")
                 || ids.contains(&"iron_ore") && allow_break && c.stationary_surveys >= 2
                     && next.i("nearbyMatches") == Some(0)
+                    && (!ore_escape || vertical::rejoin_shaft(s, w).is_none())
                     && w.block(origin.down().down()).is_some_and(|b| b.is_air()))
             && let Some(moves) = super::prospect::shelf::route(s,w,&c.ore_surveys,
                 &c.shelf_attempts, if diamond_scout { Mineral::Diamond } else if ids.contains(&"iron_ore") { Mineral::Iron } else { Mineral::Obsidian })
+                .or_else(|| {
+                    // First give a fresh stair landing priority. On a stall,
+                    // only revisit an old landing en route to a verified cut.
+                    if diamond_scout && (c.stationary_surveys == 1
+                        || c.stationary_surveys > 1 && c.stationary_surveys.is_multiple_of(16))
+                    {
+                        return_path::shelf_branch(s,w,&c.ore_surveys,&c.shelf_attempts)
+                    } else { None }
+                })
         {
             // When a cave ceiling blocks every straight descent, keep
             // the roof intact until there is a known lower landing. If
@@ -11487,6 +11501,86 @@ mod tests {
         assert!(stone_stair(&s, &soil_lane(6).world, &ids, 1).is_none());
         s.inventory[0] = None;
         assert!(stone_stair(&s, &sim.world, &ids, 1).is_none());
+    }
+
+    #[test]
+    fn diamond_scout_crosses_spent_stairs_only_to_a_proven_new_branch() {
+        use crate::path::MoveKind;
+        for (dx, dz) in [(1,0), (-1,0), (0,1), (0,-1)] {
+            let (mut b, mut s, mut w) = fixture();
+            s.integrated = true;
+            s.pos.y = 45.;
+            let f = s.feet();
+            let at = |x, y, z| f.offset(dx*x-dz*z, y, dz*x+dx*z);
+            w.ground = 0;
+            // Thin aquifer roof replay, Y -2..+6 relative to the stall.
+            // Each layer runs X and Z -3..+5. Normalize ordinary rock
+            // and preserve copper, water and every pocket of open air.
+            for (y, layer) in [
+                "#~~~~~~~~ #####~~~~ .######## .....#### ......... ......... ......... ......... .........",
+                "~~~~~~~~~ ###~~~~~~ #######~~ ...###### .......## ......... ......... ......... ..##.....",
+                "~~~~~~~~~ ~~~~~~~~~ ####~~~~~ ###.####~ #######.# ######### ######### ######### #########",
+                "~~~~~~~~~ ~~~#####~ ######### ###...### #######.. ######### ######### ######### #########",
+                "~~C###### ##C###.## ######.## ###....#. #######.. ######### ######### ######### #########",
+                "##C###### #CC###..# #CC###.#. #C###..#. ########. ######### ######### ######### #########",
+                "######### ######... #C######. ########. ######### ######### ######### ######### #########",
+                "CC####### #######.. ########. ######### ######### ######### ######### ######### #########",
+                "CC####### ########. ######### ######### ######### ######### ######### ######### #########",
+            ].iter().enumerate() {
+                for (z, row) in layer.split_whitespace().enumerate() {
+                    for (x, ch) in row.bytes().enumerate() {
+                        let block = match ch {
+                            b'.' => "air", b'~' => "water", b'C' => "copper_ore",
+                            b'#' => "stone", _ => unreachable!(),
+                        };
+                        w.set(at(x as i32 - 3, y as i32 - 2, z as i32 - 3), block);
+                    }
+                }
+            }
+            let mut iron = Item::new("iron_pickaxe", 1);
+            iron.damage = iron.max_damage - 192;
+            s.inventory[27] = Some(iron);
+            let history = [at(5,1,1), at(4,0,1), at(5,4,-2), at(3,2,-2), at(2,1,0), f];
+            assert!(return_path::branch_ascent(&s, &w, &history).is_none());
+            assert!(super::super::prospect::shelf::route(&s, &w, &history, &[], Mineral::Diamond).is_none());
+            let stage = goal("credits").with("freshWorld", true);
+            let hint = Json::obj().with("kind", "scout").with("nearbyMatches", 0)
+                .with("lookFor", vec!["diamond_ore", "deepslate_diamond_ore"]);
+            start(&mut b, &s, &w, stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.last = Json::obj().with("next", hint.clone());
+            c.last_survey = Some(f);
+            c.ore_surveys = history.to_vec();
+            b.scout(&mut c, &s, &w, &stage, &hint);
+            assert_eq!(c.last.s("strategy"), Some("shelf_descent"), "{}", c.last);
+            assert!(b.nav.segment_complete && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
+            let path = &b.nav.moves;
+            assert_eq!(path[0].kind, MoveKind::Ascend);
+            assert_eq!(path[1].kind, MoveKind::Traverse);
+            assert_eq!(path[2].kind, MoveKind::Ascend);
+            let end = path.last().unwrap();
+            assert!(end.kind == MoveKind::Descend && !end.breaks.is_empty());
+            assert!(history.iter().all(|p| p.dist_sqr(end.to) > 4));
+            for (cell, id) in [(f.up().up(), "stone"), (at(1,1,0), "water"), (at(2,0,0), "gravel")] {
+                let mut blocked = w.clone();
+                blocked.set(cell, id);
+                assert!(return_path::shelf_branch(&s, &blocked, &history, &[]).is_none());
+            }
+            assert!(return_path::shelf_branch(&s, &w, &history, &c.shelf_attempts).is_none());
+            let mut supports = vec![f.down()];
+            for m in path {
+                assert_eq!(m.from, s.feet());
+                assert!(!m.sprint && m.place.is_none());
+                assert!(super::super::prospect::shelf::retain(&s, &w, m, Mineral::Diamond));
+                for &q in &m.breaks {
+                    assert!(!supports.contains(&q));
+                    assert!(w.block(q).is_some_and(|b| b.id == "stone"));
+                    w.set(q, "air");
+                }
+                supports.push(m.to.down());
+                s.pos = m.to.bottom_center();
+            }
+        }
     }
 
     #[test]

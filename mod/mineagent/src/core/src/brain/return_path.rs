@@ -645,6 +645,53 @@ fn fork(w: &dyn BlockView, p: BlockPos) -> bool {
 // connect two flights, but are never survey destinations. Never descend
 // into a sibling shaft. The visited set also bounds flat landing loops.
 pub(super) fn branch_ascent(s: &Snapshot, w: &dyn BlockView, recent: &[BlockPos]) -> Option<Vec<Move>> {
+    ascend_to(s, w, |prefix| {
+        let to = prefix.last()?.to;
+        recent.iter().all(|p| p.dist_sqr(to) > 4).then(Vec::new)
+    })
+}
+
+// Short sideways flights can cover every stair landing with the recent
+// survey exclusion radius. A spent landing may be crossed, but only as
+// part of a pinned route to a *new* branch. Never send navigation back
+// up just to rediscover the same blocked bottom.
+pub(super) fn shelf_branch(
+    s: &Snapshot, w: &dyn BlockView, recent: &[BlockPos], avoid: &[BlockPos],
+) -> Option<Vec<Move>> {
+    use crate::brain::prospect::shelf;
+    let mut probes = 0;
+    ascend_to(s, w, |prefix| {
+        let at = prefix.last()?.to;
+        if probes >= 3 || !recent.iter().any(|p| p.dist_sqr(at) <= 4)
+            || avoid.iter().any(|q| q.x == prefix[0].to.x && q.z == prefix[0].to.z)
+            || prefix.iter().any(|m| exposed(s, w, m.to)
+                || dry_step(s, w, m.to, m.from, if m.kind == MoveKind::Ascend {
+                    MoveKind::Descend
+                } else {
+                    MoveKind::Traverse
+                }).is_none())
+        {
+            return None;
+        }
+        probes += 1;
+        // A riser or old shaft can lie above the survey plane. Project
+        // the exclusions onto that plane so no cut can remove its support.
+        let blocked: Vec<_> = prefix.iter().map(|m| &m.from)
+            .chain(recent).chain(avoid)
+            .map(|q| BlockPos::new(q.x, at.y, q.z)).collect();
+        let mut arrival = s.clone();
+        arrival.pos = at.bottom_center();
+        let branch = shelf::route(&arrival, w, recent, &blocked, shelf::Mineral::Diamond)?;
+        let end = branch.last()?;
+        (end.kind == MoveKind::Descend && !end.breaks.is_empty()
+            && end.to.y > s.feet().y).then_some(branch)
+    })
+}
+
+fn ascend_to(
+    s: &Snapshot, w: &dyn BlockView,
+    mut continuation: impl FnMut(&[Move]) -> Option<Vec<Move>>,
+) -> Option<Vec<Move>> {
     let start = s.feet();
     if !grounded(s) || s.screen_open || s.menu.is_some() || !safe(s, w, start) {
         return None;
@@ -665,9 +712,10 @@ pub(super) fn branch_ascent(s: &Snapshot, w: &dyn BlockView, recent: &[BlockPos]
                 let mut moves = prefix.clone();
                 moves.push(step);
                 if dy == 1 && to.y >= start.y + 2
-                    && recent.iter().all(|p| p.dist_sqr(to) > 4)
                     && !fork(w, to) && !fork(w, from)
+                    && let Some(branch) = continuation(&moves)
                 {
+                    moves.extend(branch);
                     return Some(moves);
                 }
                 queue.push_back((to, moves));
