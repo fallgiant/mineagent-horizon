@@ -392,8 +392,17 @@ impl Packing {
         Some((slot, probe_release))
     }
 
-    fn spoil(&mut self, args: &Json, s: &Snapshot, free: usize, uphill: bool) -> Option<usize> {
-        let (slot, _) = self.spoil_candidate(args, s, free, uphill)?;
+    fn spoil(&mut self, args: &Json, s: &Snapshot, free: usize, uphill: bool, incoming: &[String]) -> Option<usize> {
+        let (mut slot, _) = self.spoil_candidate(args, s, free, uphill)?;
+        // Discarding a partial stack of the very rock ahead immediately
+        // consumes the new slot again. Only rerank the existing incidental
+        // surface candidates, never a bulk release or retry after pickup.
+        if uphill && free == 1 && !incoming.is_empty() && upper_probe(args, s)
+            && !self.nearby_spoil(s) && incidental_tail(s) == Some(slot)
+            && s.item(slot).is_some_and(|it| incoming.iter().any(|id| id == it.short()))
+        {
+            slot = incidental_tail_except(s, incoming).unwrap_or(slot);
+        }
         let item = s.item(slot)?;
         self.aiming = None;
         self.retried_spoil = self.nearby_spoil(s);
@@ -568,12 +577,17 @@ fn full_stacks(s: &Snapshot, id: &str) -> usize {
 }
 
 fn incidental_tail(s: &Snapshot) -> Option<usize> {
+    incidental_tail_except(s, &[])
+}
+
+fn incidental_tail_except(s: &Snapshot, incoming: &[String]) -> Option<usize> {
     if full_stacks(s, "cobblestone") < 3 { return None; }
     (9..36).filter_map(|slot| {
         let it = s.item(slot)?;
         if !regular(it) || it.count == 64
             || !matches!(it.short(), "andesite" | "granite" | "diorite" | "tuff")
         { return None; }
+        if incoming.iter().any(|id| id == it.short()) { return None; }
         let unique = full_stacks(s, it.short()) == 0;
         if s.food < 16 && unique {return None;}
         Some((unique, it.count, slot))
@@ -813,7 +827,10 @@ impl Brain {
             && (!w.block(s.feet().down()).is_some_and(|b| b.full() && b.standable()
                 && !b.unsafe_floor && !b.falls && !b.dangerous && b.fluid == crate::blocks::Fluid::None))
         { return false; }
-        let Some(index) = self.packing.spoil(args, s, free, upper) else {
+        let incoming = if upper && free == 1 && candidate.is_some_and(|(i, _)| incidental_tail(s) == Some(i)) {
+            self.campaign.as_ref().and_then(|c| c.stair_materials(s, w))
+        } else { None };
+        let Some(index) = self.packing.spoil(args, s, free, upper, incoming.as_deref().unwrap_or_default()) else {
             return false;
         };
         self.pending_inventory.push_back(InvOp::Throw { index, all: true });
@@ -997,15 +1014,15 @@ mod tests {
         let mut pack = Packing::default();
         for id in ["gold_ingot", "obsidian", "cobblestone"] {
             s.inventory[9..13].fill(Some(Item::new(id, 64)));
-            assert_eq!(pack.spoil(&args.clone().with("discardSurplus", false), &s, 0,false), None);
-            assert_eq!(pack.spoil(&args.clone().with("freshWorld", false), &s, 0,false), None);
-            assert_eq!(pack.spoil(&args, &s, 3,false), None);
-            assert_eq!(pack.spoil(&args, &s, 1,false), (id == "cobblestone").then_some(9));
+            assert_eq!(pack.spoil(&args.clone().with("discardSurplus", false), &s, 0,false,&[]), None);
+            assert_eq!(pack.spoil(&args.clone().with("freshWorld", false), &s, 0,false,&[]), None);
+            assert_eq!(pack.spoil(&args, &s, 3,false,&[]), None);
+            assert_eq!(pack.spoil(&args, &s, 1,false,&[]), (id == "cobblestone").then_some(9));
         }
-        assert_eq!(pack.spoil(&args, &s, 1,false), None);
+        assert_eq!(pack.spoil(&args, &s, 1,false,&[]), None);
         s.millis += 5001;
         s.inventory[9] = None;
-        assert_eq!(pack.spoil(&args, &s, 1,false), None);
+        assert_eq!(pack.spoil(&args, &s, 1,false,&[]), None);
     }
 
     fn credits_spoil() -> (Snapshot, Json) {
@@ -1455,6 +1472,30 @@ mod tests {
             s.inventory[36+ix]=Some(Item::new(id,1));
         }
         (s,args)
+    }
+
+    #[test]
+    fn upper_stair_keeps_the_partial_stack_needed_for_incoming_stone() {
+        let (mut s, args) = plateau_inventory();
+        s.pos.y = 50.;
+        s.inventory[16] = None;
+        s.inventory[12].as_mut().unwrap().count = 61;
+        s.inventory[18].as_mut().unwrap().count = 5;
+        let cuts = ["stone".to_string(), "andesite".to_string()];
+        assert_eq!(Packing::default().spoil(&args, &s, 1, true, &[]), Some(18));
+        let mut pack = Packing::default();
+        assert_eq!(pack.spoil(&args, &s, 1, true, &cuts), Some(21));
+        assert_eq!(pack.last_spoil.unwrap().0, "minecraft:tuff");
+        assert_eq!(s.count("cobblestone"), 253);
+        assert_eq!(s.count("cobbled_deepslate"), 192);
+        for flag in ["discardSurplus", "freshWorld", "creditsRun"] {
+            let denied = args.clone().with(flag, false);
+            assert_eq!(Packing::default().spoil(&denied, &s, 1, true, &cuts), None);
+        }
+        s.inventory[21].as_mut().unwrap().enchantments.push(("minecraft:unbreaking".into(),1));
+        assert_eq!(Packing::default().spoil(&args, &s, 1, true, &cuts), Some(20));
+        let all = ["andesite", "granite", "diorite"].map(String::from);
+        assert_eq!(Packing::default().spoil(&args, &s, 1, true, &all), Some(18));
     }
 
     #[test]

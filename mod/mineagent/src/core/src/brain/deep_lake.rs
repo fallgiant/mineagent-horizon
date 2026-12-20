@@ -194,6 +194,14 @@ impl super::Campaign {
                 || self.deep_lake.descent_room(after, w, stage, &self.trail, self.heading)
         })
     }
+
+    // Only hint at incoming material for an independently authorized
+    // storage choice. Neither the preview nor the throw advances the probe.
+    pub(in super::super) fn stair_materials(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Vec<String>> {
+        let stage = self.stages.get(self.index)?;
+        let moves = self.deep_lake.descent_preview(s, w, stage, &self.trail, self.heading)?;
+        moves.iter().flat_map(|m| &m.breaks).map(|p| w.block(*p).map(|b| b.id)).collect()
+    }
 }
 
 impl Probe {
@@ -1060,23 +1068,29 @@ impl Probe {
             test.decision == "gallery" && !moves.is_empty())
     }
 
+    fn descent_preview(
+        &self, after: &Snapshot, w: &dyn BlockView, stage: &Json, trail: &ReturnPath, heading: u32,
+    ) -> Option<Vec<Move>> {
+        if self.done || self.rejoining || self.legs == 0 || self.flat != 0
+            || self.end != Some(after.feet()) || after.feet().y <= BANK_Y
+            || stage.get("lakeSearchLegs").is_some() || !authorized(stage)
+        {
+            return None;
+        }
+        let mut test = self.clone();
+        let steps = test.direct(after, w, stage, trail, heading)?;
+        (test.decision == "descend").then_some(steps)
+    }
+
     // Between flights a single free slot is enough only if every
     // forthcoming drop fits its existing stack. Preview the actual cuts
     // before spending surplus. No route or permission is granted here.
     fn descent_room(
         &self, after: &Snapshot, w: &dyn BlockView, stage: &Json, trail: &ReturnPath, heading: u32,
     ) -> bool {
-        if self.done || self.rejoining || self.legs == 0 || self.flat != 0
-            || self.end != Some(after.feet()) || after.feet().y <= BANK_Y
-            || stage.get("lakeSearchLegs").is_some() || !authorized(stage)
-        {
-            return false;
-        }
-        let mut test = self.clone();
-        let Some(steps) = test.direct(after, w, stage, trail, heading) else {
+        let Some(steps) = self.descent_preview(after, w, stage, trail, heading) else {
             return false;
         };
-        if test.decision != "descend" { return false; }
         let mut room = std::collections::BTreeMap::<String, u32>::new();
         for p in steps.iter().flat_map(|m| &m.breaks) {
             let Some(b) = w.block(*p) else { return false; };
@@ -2142,6 +2156,40 @@ mod tests {
         let second = p.leg(&s, &w, &stage, &trail, 0).unwrap();
         assert_eq!(second.last().unwrap().to, start.offset(0, -8, 8));
         assert!(second[0].breaks.contains(&start.offset(0, -5, 5)));
+    }
+
+    #[test]
+    fn loaded_stair_keeps_room_for_both_rock_drops_before_the_next_flight() {
+        use crate::{brain::Brain, snapshot::{InvOp, Item}};
+        let (mut s, mut w, mut probe, stage) = surface(54);
+        let stage = stage.with("discardSurplus", true);
+        let mut trail = ReturnPath::default();
+        trail.observe(&s, &w, true);
+        for m in probe.leg(&s, &w, &stage, &trail, 0).unwrap() {
+            land(&mut s, &mut w, &mut trail, &m);
+        }
+        let base = s.feet();
+        w.set(base.offset(1, -1, 0), "andesite");
+        s.inventory[4..35].fill(Some(Item::new("wooden_pickaxe", 1)));
+        s.inventory[9..12].fill(Some(Item::new("cobblestone", 64)));
+        s.inventory[12] = Some(Item::new("cobblestone", 61));
+        s.inventory[13..16].fill(Some(Item::new("cobbled_deepslate", 64)));
+        s.inventory[17] = Some(Item::new("andesite", 64));
+        s.inventory[18] = Some(Item::new("andesite", 5));
+        s.inventory[19] = Some(Item::new("tuff", 36));
+
+        let mut brain = Brain::new("test", "epoch".into());
+        brain.call("agent.campaign_start", &stage, &s, &w);
+        let campaign = brain.campaign.as_mut().unwrap();
+        campaign.trail = trail;
+        campaign.deep_lake = probe;
+        let args = stage.with("creditsRun", true).with("pinnedGather", true).with("goal", "dragon");
+        assert!(brain.pack_supplies(&args, &s, &w));
+        (s.yaw, s.pitch) = brain.pending_look.take().unwrap();
+        s.millis += 120;
+        assert!(brain.pack_supplies(&args, &s, &w));
+        assert_eq!(brain.pending_inventory.pop_front(), Some(InvOp::Throw { index: 19, all: true }));
+        assert_eq!(brain.campaign.as_ref().unwrap().deep_lake.legs, 1);
     }
 
     #[test]
