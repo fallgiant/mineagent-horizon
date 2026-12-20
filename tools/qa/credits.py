@@ -6,7 +6,8 @@ MINEAGENT_END_TRACE=1 enables an optional read-only end-trace.jsonl for new
 managed credits_lab or credits_streak trials only. It never determines a win.
 
 Creates one new random world and retains it for inspection. Does not quit, join
-an existing save, issue game commands or grant items. The audit covers Horizon's
+an existing save or grant items. Optional fast-forward permits exactly one
+pre-campaign tick rate command in an isolated lab. The audit covers Horizon's
 control/input trace, world events, native campaign and persisted saves. It assumes
 a trusted client and exclusive use of its native bridge. Other mods, direct file
 edits or activity bypassing Horizon's trace cannot be ruled out by this script.
@@ -517,6 +518,15 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
     control("wait-ready", 180, timeout=200)
     trace.poll(name, expected)
     check(trace.opened, "Missing world-open event")
+    speed = None
+    if lab_game_dir is not None:
+        from qa_speed import accelerate
+        speed = accelerate(native)
+        if speed:
+            # Horizon redacts console lines. The exact single tick command and
+            # both clock receipts are checked by accelerate before accepting
+            # this one sequence entry. Empty inventory and save checks follow.
+            trace.poll(name, "command <redacted>")
     epoch = native("mineagent.bridge_status")["epoch"]
     initial = guard(name, epoch)
     check(initial["dimension"] == (OVERWORLD if resume is None else resume["dimension"])
@@ -535,6 +545,8 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
               and start["dimension"] == initial["dimension"] and start["difficulty"] == resume["difficulty"],
               "Loaded a different save")
         trace.end |= initial["dimension"] == END
+    if speed:
+        start["speed"] = speed
     emit("spawn" if resume is None else "resume_start", world=name, **start)
     status = native("agent.campaign_status")
     check(not status["active"], "Campaign already active")
