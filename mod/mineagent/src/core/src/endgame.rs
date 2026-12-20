@@ -1103,6 +1103,7 @@ pub struct Endgame {
     fortress_hint: Option<BlockPos>,
     blaze_farm: Option<fortress::farm::Farm>,
     next_blaze_bow: u64,
+    blaze_flank: Option<(String, u64, u8)>,
     next_cage_probe: u64,
     next_deck_defense: u64,
     nether_coverage: fortress::Coverage,
@@ -2752,6 +2753,7 @@ impl Endgame {
         if !s.in_world || s.dead || s.dimension.trim_start_matches("minecraft:") != "the_nether" {
             self.blaze_farm = None;
             self.next_cage_probe = 0;
+            self.blaze_flank = None;
         }
         self.cycle.observe(s, w);
         if let Some(lower) = self.cliff.landed(s, w) {
@@ -3101,7 +3103,7 @@ impl Endgame {
                 self.finish_blaze(s, w, &old);
             }
         }
-        if kind == "blaze" && let Some(step) = self.bow_hunt(s,w) {
+        if kind == "blaze" && let Some(step) = self.bow_acquire(s,w) {
             return Some(step);
         }
         let skip = self

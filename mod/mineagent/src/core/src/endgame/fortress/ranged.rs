@@ -147,7 +147,7 @@ fn adjacent_step(s: &Snapshot, w: &dyn BlockView, drop: Vec3) -> Option<Step> {
     None
 }
 
-pub(crate) fn route(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo, full: bool) -> bool {
+fn ready(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
     if s.dimension.trim_start_matches("minecraft:") != "the_nether"
         || !s.in_world
         || !s.integrated
@@ -205,6 +205,13 @@ pub(crate) fn route(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo, full: bool)
     {
         return false;
     }
+    true
+}
+
+pub(crate) fn route(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo, full: bool) -> bool {
+    if !ready(s, w, e) {
+        return false;
+    }
     let prediction = e
         .pos
         .add(e.vel.horizontal().scale(s.eye().distance(e.pos) / 3.));
@@ -238,6 +245,20 @@ pub(crate) fn route(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo, full: bool)
 
 impl Endgame {
     pub(in crate::endgame) fn bow_hunt(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        self.bow_order(s, w, false)
+    }
+
+    // A moving survey may intercept with a shot, but must not replace
+    // its own navigation every tick. Only a new acquisition may relocate.
+    pub(in crate::endgame) fn bow_acquire(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+    ) -> Option<Step> {
+        self.bow_order(s, w, true)
+    }
+
+    fn bow_order(&mut self, s: &Snapshot, w: &dyn BlockView, relocate: bool) -> Option<Step> {
         if s.tick < self.next_blaze_bow || s.using_item && !s.blocking || kit(s).is_none() {
             return None;
         }
@@ -267,7 +288,7 @@ impl Endgame {
         }
         self.next_blaze_bow = s.tick.saturating_add(20);
         if !route(s, w, e, true) || crate::combat::blaze_aim(s, e, w).is_none() {
-            return None;
+            return if relocate { self.flank(s, w, e) } else { None };
         }
         let (tool, args) = fight(s, "blaze", Some(&e.uuid), None)?;
         let step = (
@@ -280,6 +301,86 @@ impl Endgame {
         self.arm_blaze(s, w, &step);
         self.next_blaze_bow = s.tick.saturating_add(200);
         Some(step)
+    }
+    // A shot straight down a bridge can send the rod into lava even
+    // when the blaze itself is safely over brick. Find an oblique angle
+    // *before* leaving our bank. This only authorizes a walk. The next
+    // handoff must reacquire and recheck the shot from actual feet.
+    fn flank(&mut self, s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> Option<Step> {
+        if !ready(s, w, e)
+            || e.pos.distance_sqr(s.pos) < 144.
+            || e.vel.length() > 0.05
+            || s.vel.horizontal_length() > 0.1
+            || !farm::drop_risk(s, w, e.pos)
+        {
+            return None;
+        }
+        let target = landing(w, e.pos)?;
+        if target.y != s.feet().y || !masonry(w, target.down()) {
+            return None;
+        }
+        if self
+            .blaze_flank
+            .as_ref()
+            .is_none_or(|(id, _, _)| id != &e.uuid)
+        {
+            self.blaze_flank = Some((e.uuid.clone(), 0, 0));
+        }
+        let (_, next, walks) = self.blaze_flank.as_mut()?;
+        if s.tick < *next || *walks >= 2 {
+            return None;
+        }
+        *next = s.tick.saturating_add(80);
+        let mut options = Vec::new();
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for side in [-4, -3, -2, -1, 0, 1, 2, 3, 4] {
+                let p = target.offset(8 * x - side * z, 0, 8 * z + side * x);
+                let gap = p.bottom_center().distance_sqr(e.pos);
+                if !(8.25 * 8.25..=10. * 10.).contains(&gap)
+                    || p.dist_sqr(s.feet()) > 18 * 18
+                    || self.visited.iter().any(|q| q.dist_sqr(p) < 4)
+                    || !masonry(w, p.down())
+                    || !dry(w, p)
+                {
+                    continue;
+                }
+                options.push((p.dist_sqr(s.feet()), p));
+            }
+        }
+        options.sort_unstable();
+        let mut preview = s.clone();
+        preview.vel = Vec3::new(0., 0., 0.);
+        let mut probes = 0;
+        for (_, p) in options {
+            preview.pos = p.bottom_center();
+            if !route(&preview, w, e, false) || crate::combat::blaze_aim(&preview, e, w).is_none() {
+                continue;
+            }
+            if probes >= 3 {
+                break;
+            }
+            probes += 1;
+            if !route(&preview, w, e, true) {
+                continue;
+            }
+            if let Some(step) = checked_leg(s, w, p, false, |path| {
+                path.moves.len() <= 18
+                    && path.moves.iter().all(|m| {
+                        m.to.y == p.y
+                            && protected_deck(w, m.to)
+                            && !near_piglin(s, m.to, false)
+                            && m.to.bottom_center().distance_sqr(e.pos) >= 6. * 6.
+                            && [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                                .into_iter()
+                                .all(|(x, z)| dry(w, m.to.offset(x, 0, z)))
+                    })
+            }) {
+                *walks += 1;
+                self.visit(p);
+                return Some(step);
+            }
+        }
+        None
     }
 }
 
@@ -405,6 +506,68 @@ mod tests {
             w.set(base.offset(dx, -1, dz), "lava");
             assert!(!route(&s, &w, &s.entities[0], true));
             assert!(top_pickup(&s, &w, item).is_none());
+        }
+    }
+
+    #[test]
+    fn stationary_rim_blaze_gets_a_checked_side_angle_before_shooting() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (mut s, mut w) = field();
+            let origin = s.feet();
+            let tile = |across: i32, along: i32| {
+                origin.offset(across * dz + along * dx, 0, along * dz - across * dx)
+            };
+            // Narrow brick deck, a fire trench behind the blaze, and a raised cage.
+            for across in -4..=9 {
+                for along in -10..=1 {
+                    w.set(tile(across, along).down(), "nether_bricks");
+                }
+                for along in 2..=5 {
+                    w.set(tile(across, along).down(), "lava");
+                }
+            }
+            w.set(tile(1, -1), "nether_bricks");
+            w.set(tile(1, -1).up(), "spawner");
+            s.pos = tile(-2, -16).bottom_center();
+            s.entities[0].pos =
+                origin
+                    .bottom_center()
+                    .add(Vec3::new(0.45 * dx as f64, 0., 0.45 * dz as f64));
+            s.using_item = true;
+            s.blocking = true;
+            let mut policy = Endgame::default();
+            assert!(!route(&s, &w, &s.entities[0], true));
+            let (tool, args) = policy.bow_acquire(&s, &w).expect("oblique dry firing line");
+            assert_eq!(tool, "baritone.goto");
+            for k in ["allowBreak", "allowPlace", "allowParkour", "allowSprint"] {
+                assert_eq!(args.b(k), Some(false));
+            }
+            let dest = BlockPos::new(
+                args.i("x").unwrap() as i32,
+                args.i("y").unwrap() as i32,
+                args.i("z").unwrap() as i32,
+            );
+            assert!(dest.dist_sqr(origin) >= 64);
+            assert!(policy.hunt.is_none());
+            s.tick += 25;
+            assert!(
+                policy.bow_acquire(&s, &w).is_none(),
+                "unchanged origin throttled"
+            );
+            let mut blocked = w.clone();
+            for k in -24..=24 {
+                blocked.set(tile(k, -12).down(), "lava");
+            }
+            assert!(Endgame::default().bow_acquire(&s, &blocked).is_none());
+            s.pos = dest.bottom_center();
+            s.tick += 40;
+            assert!(route(&s, &w, &s.entities[0], true));
+            let mut breached = w.clone();
+            breached.set(origin.down(), "lava");
+            assert!(Endgame::default().bow_acquire(&s, &breached).is_none());
+            let (tool, args) = policy.bow_acquire(&s, &w).unwrap();
+            assert_eq!(tool, "combat.start_entity");
+            assert!(args.s("requestId").unwrap().starts_with(HUNT_BOW));
         }
     }
 
