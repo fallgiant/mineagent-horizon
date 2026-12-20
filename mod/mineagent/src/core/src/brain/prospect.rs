@@ -663,7 +663,11 @@ pub(super) fn survey(
                                 | "diorite"
                                 | "tuff"
                                 | "calcite"
-                        ) || ctx.clear_cost(q) >= INF
+                        ) && !(tier == 2 && descend && remaining > 6
+                            && matches!(b.id.as_str(), "sulfur" | "cinnabar")
+                            && b.full() && b.standable() && b.breakable() && !b.avoid_break
+                            && b.fluid == crate::blocks::Fluid::None)
+                            || ctx.clear_cost(q) >= INF
                         {
                             return false;
                         }
@@ -902,6 +906,29 @@ mod tests {
         let (goal, mode) = route(&sim.snapshot(), &sim.world, IRON, true, 0).unwrap();
         assert_eq!(mode, "prospect_level");
         assert!(goal.is_in_goal(BlockPos::new(3, 16, 0)));
+    }
+
+    #[test]
+    fn iron_stair_can_cross_plain_mineral_bands_but_not_potent_sulfur() {
+        for mineral in ["sulfur", "cinnabar", "potent_sulfur"] {
+            let mut sim = miner();
+            let f = sim.snapshot().feet();
+            for (dx, dz) in AXES {
+                for i in 1..=4 {
+                    for h in -1..=2 {
+                        sim.world.set(f.offset(dx*i, h-i, dz*i), mineral);
+                    }
+                }
+            }
+            let s = sim.snapshot();
+            assert!(route(&s, &sim.world, IRON, false, 0).is_none());
+            let route = route(&s, &sim.world, IRON, true, 0);
+            if mineral == "potent_sulfur" {
+                assert!(route.is_none());
+            } else {
+                assert_eq!(route.unwrap().1, "stone_stair", "{mineral}");
+            }
+        }
     }
 
     #[test]
