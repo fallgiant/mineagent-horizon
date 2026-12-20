@@ -453,11 +453,23 @@ fn surface_margin(args: &Json, s: &Snapshot) -> bool {
 // the first animal drop before the second can be collected. Keep room for
 // both while quiet. Prefer a tail already backed by a full matching stack.
 // Dirt, gravel, fuel, crops and food (including emergency food) stay put.
+fn chicken_room(args: &Json, s: &Snapshot) -> bool {
+    solo_identity(args,s) && s.feet().y >= 48 && !s.inventory_pending
+        && matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
+        && args.b("discardSurplus") == Some(true)
+        && full_stacks(s,"cobblestone") >= 3 && full_stacks(s,"cobbled_deepslate") >= 3
+        && crate::progression::deep_meal::reserve(s) == 0
+        && s.count("crafting_table") > 0
+        && (s.count("chicken") > 0 || s.entities.iter().any(|e|
+            e.short_kind()=="chicken" && e.pos.distance_sqr(s.pos) <= 64.
+                && crate::forage::prey(s,e,true).is_some()))
+}
+
 fn surface_tail(args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
     // The normal surface margin closes as health drops. A returning
     // miner may still have six full scaffold stacks plus two tails and
     // no place for the first food drop. Preserve all six full stacks.
-    let hungry = free == 0 && (s.food <= 14 || s.health < 14.)
+    let hungry = (free == 0 || free == 1 && chicken_room(args,s)) && (s.food <= 14 || s.health < 14.)
         && s.health > args.f("retreatHealth").unwrap_or(9.).clamp(9.,20.) as f32
         && args.b("discardSurplus") == Some(true) && solo_identity(args,s)
         && matches!(s.dimension.as_str(), "overworld" | "minecraft:overworld")
@@ -473,7 +485,16 @@ fn surface_tail(args: &Json, s: &Snapshot, free: usize) -> Option<usize> {
             let it = s.item(slot)?;
             (regular(it) && it.count < 64 && matches!(it.short(), "cobblestone" | "cobbled_deepslate"))
                 .then_some((it.count,slot))
-        }).min().map(|(_,slot)|slot);
+        }).min().map(|(_,slot)|slot).or_else(|| {
+            // A partial scaffold stack in the hotbar is never eligible.
+            // Keep the same six full stacks, fuel, logs and cooking kit.
+            if !chicken_room(args,s) { return None; }
+            (9..36).filter_map(|slot| {
+                let it = s.item(slot)?;
+                (regular(it) && it.count < 64 && matches!(it.short(),"andesite"|"diorite"|"granite"|"tuff"))
+                    .then_some((it.count,slot))
+            }).min().map(|(_,slot)|slot)
+        });
     }
     // A surface meal can require the last two slots in succession for
     // fuel and cooked output. Unlike a loaded mine departure, this case
@@ -884,10 +905,10 @@ impl Brain {
         // maintenance and resume foraging as soon as one slot is available.
         if s.health < 14. || s.food <= 14 {
             let retreat = args.f("retreatHealth").unwrap_or(9.).clamp(9., 20.) as f32;
-            if free != 0 || s.health <= retreat { return false; }
+            if s.health <= retreat || free > 1 || free == 1 && !chicken_room(args,s) { return false; }
             // Before sacrificing a stack for food, try one cursor-free
             // cross-inventory merge. Never stage a tool swap in danger.
-            if solo_identity(args, s) && s.health >= 14. {
+            if free == 0 && solo_identity(args, s) && s.health >= 14. {
                 self.packing.reconcile(s);
                 if let Some(ops) = self.packing.merge_mode(s, true) {
                     self.pending_inventory.extend(ops);
@@ -2132,6 +2153,32 @@ mod tests {
         let mut short = s.clone();
         short.inventory[14] = Some(Item::new("dirt",64));
         assert!(!b.pack_supplies(&args,&short,&w));
+        assert!(b.pack_supplies(&args,&s,&w));
+        assert_eq!(b.pending_inventory.pop_front(), Some(InvOp::Throw{index:16,all:true}));
+        s.inventory[16] = None;
+        s.millis += 6000;
+        assert!(!b.pack_supplies(&args,&s,&w));
+    }
+
+    #[test]
+    fn wounded_chicken_cook_gets_a_second_slot_without_touching_hotbar() {
+        let mut s = full();
+        s.integrated = true;
+        s.food = 11;
+        s.health = 11.55;
+        s.inventory[4] = Some(Item::new("cobbled_deepslate",31));
+        s.inventory[9..12].fill(Some(Item::new("cobblestone",64)));
+        s.inventory[12..15].fill(Some(Item::new("cobbled_deepslate",64)));
+        s.inventory[15] = Some(Item::new("crafting_table",1));
+        s.inventory[16] = Some(Item::new("tuff",52));
+        s.inventory[17] = None;
+        let args = Json::obj().with("goal","dragon").with("pinnedGather",true)
+            .with("creditsRun",true).with("freshWorld",true).with("discardSurplus",true);
+        let mut b = Brain::new("test","epoch".into());
+        let w = GridWorld::flat();
+        assert!(!b.pack_supplies(&args,&s,&w));
+        s.inventory[18] = Some(Item::new("chicken",1));
+        assert!(!b.pack_supplies(&args.clone().with("discardSurplus",false),&s,&w));
         assert!(b.pack_supplies(&args,&s,&w));
         assert_eq!(b.pending_inventory.pop_front(), Some(InvOp::Throw{index:16,all:true}));
         s.inventory[16] = None;
