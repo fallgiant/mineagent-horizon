@@ -288,7 +288,7 @@ impl Endgame {
         }
         self.next_blaze_bow = s.tick.saturating_add(20);
         if !route(s, w, e, true) || crate::combat::blaze_aim(s, e, w).is_none() {
-            return if relocate { self.flank(s, w, e) } else { None };
+            return if relocate { self.ranged_flank(s, w, e) } else { None };
         }
         let (tool, args) = fight(s, "blaze", Some(&e.uuid), None)?;
         let step = (
@@ -306,7 +306,7 @@ impl Endgame {
     // when the blaze itself is safely over brick. Find an oblique angle
     // *before* leaving our bank. This only authorizes a walk. The next
     // handoff must reacquire and recheck the shot from actual feet.
-    fn flank(&mut self, s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> Option<Step> {
+    fn ranged_flank(&mut self, s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> Option<Step> {
         if !ready(s, w, e)
             || e.pos.distance_sqr(s.pos) < 144.
             || e.vel.length() > 0.05
