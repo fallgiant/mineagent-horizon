@@ -47,6 +47,7 @@ pub(super) struct Probe {
     mouth: Option<BlockPos>,
     flat: u32,
     look: cave::Look,
+    lookout: Option<BlockPos>,
     first_gallery: u32,
     done: bool,
     end: Option<BlockPos>,
@@ -700,6 +701,7 @@ impl Probe {
             .with("decision", self.decision)
             .with("galleryLegs", self.flat)
             .with("caveLook", self.look.spent())
+            .with("caveLookout", self.lookout.map(|p| p.arr()))
             .with("firstGalleryLegs", self.first_gallery)
             .with("rejoins", u32::from(self.rejoins))
             .with("stairReturn", self.returned_to_stair)
@@ -890,6 +892,7 @@ impl Probe {
         heading: u32,
     ) -> Option<Vec<Move>> {
         self.attempted = Some((s.feet(), s.tick));
+        self.lookout = None;
         if let Some(walk) = self.cave_walk(s, w, stage, trail) {
             return Some(walk);
         }
@@ -1233,7 +1236,17 @@ impl Probe {
             FLIGHT
         };
         let preview = if opening { OPENING_DEPTH } else { length };
+        // Near the aquifer, look one tread beyond a descending handoff.
+        // A full flight into a blind pocket otherwise wins merely because
+        // it was the first heading. Preserve explicit survey budgets.
+        let deep = !opening && start.y <= -32 && stage.get("lakeSearchLegs").is_none();
+        let onward = if deep && descending {
+            (length + 1).min(start.y - BANK_Y)
+        } else {
+            preview
+        };
         let mut best = Vec::new();
+        let mut best_rank = (None, 0);
         // Keep a successful heading across campaign handoffs. Turning on
         // every four-step segment soon runs the probe into its own stair.
         let bearing = self
@@ -1251,10 +1264,33 @@ impl Probe {
             .unwrap_or(heading as usize);
         for k in 0..4 {
             let (dx, dz) = AXES[(bearing + k) % 4];
+            // Rank only air chambers within the remaining funded cuts.
+            // A hint is worthless unless the ordinary dry-cut checks below
+            // succeed for *every* intervening step. Only commit this flight.
+            let hint = if deep && !descending {
+                let left = (budget - self.flat).min(limit + budget - self.legs).min(FLAT_LEGS);
+                cave::gallery_hint(w, start, dx, dz, FLIGHT * left as i32)
+            } else if deep && start.y - length == BANK_Y
+                && cave::window(w, start.offset(dx * length, -length, dz * length), dx, dz)
+            {
+                Some((length, (dx, dz)))
+            } else {
+                None
+            };
+            let window = hint.map(|(n, _)| n);
+            // An equally long blind bore cannot beat the current bearing.
+            if window.is_none() && best_rank.1 == onward {
+                continue;
+            }
             let mut moves = Vec::new();
             let mut from = start;
-            for _ in 0..preview {
-                let to = from.offset(dx, if descending { -1 } else { 0 }, dz);
+            for i in 0..onward.max(window.unwrap_or(0)) {
+                let (x, z) = if i >= FLIGHT {
+                    hint.map_or((dx, dz), |(_, axis)| axis)
+                } else {
+                    (dx, dz)
+                };
+                let to = from.offset(x, if descending { -1 } else { 0 }, z);
                 if self.columns.iter().any(|p| p.x == to.x && p.z == to.z)
                     || self.old_site(to, OLD_TUNNEL)
                     || !w.block(to.down()).is_some_and(|b| {
@@ -1292,10 +1328,27 @@ impl Probe {
                 });
                 from = to;
             }
-            if moves.len() > best.len() {
+            // Already-open aisles belong to cave_walk. Do not charge a
+            // separate one-step flight for each cell of the same chamber.
+            let reached = window.filter(|&n| {
+                n <= moves.len() as i32 && moves[..n as usize].iter().any(|m| !m.breaks.is_empty())
+            });
+            let rank = (
+                reached.map(std::cmp::Reverse),
+                (moves.len() as i32).min(onward),
+            );
+            if rank > best_rank {
+                if let Some(n) = reached {
+                    // Stop at the first lookout. A lateral aperture can
+                    // disappear again before the normal four-step stop.
+                    moves.truncate(n as usize);
+                }
                 best = moves;
+                best_rank = rank;
             }
-            if best.len() == preview as usize {
+            if (!deep || descending && start.y - length > BANK_Y)
+                && best.len() == onward as usize
+            {
                 break;
             }
         }
@@ -1314,6 +1367,7 @@ impl Probe {
             self.shaft = false;
             return None;
         }
+        self.lookout = best_rank.0.and_then(|_| best.last().map(|m| m.to));
         best.truncate(length as usize);
         self.end = Some(best.last()?.to);
         self.starting_obsidian = s.count("obsidian");
@@ -2859,6 +2913,140 @@ mod tests {
         s.tick += 10;
         s.pos = m.to.bottom_center();
         trail.observe(s, w, true);
+    }
+
+    // A dry two-high wall, then a full chamber, with optional lava beneath
+    // the air. The air geometry is identical in both cases.
+    fn chamber(w: &mut GridWorld, at: BlockPos, side: i32, floor: &str) -> BlockPos {
+        for n in 1..=3 {
+            for x in -1..=1 {
+                for y in 0..=2 {
+                    w.set(at.offset(x, y, side * n), "air");
+                }
+            }
+        }
+        let source = at.offset(0, -1, side * 2);
+        w.set(source, floor);
+        source
+    }
+
+    #[test]
+    fn deep_gallery_stops_at_a_dry_window_and_only_then_can_see_the_pool() {
+        for side in [-1, 1] {
+            for floor in ["stone", "lava"] {
+                let (mut s, mut w, mut trail, stage) = mine_at(BANK_Y);
+                let mut probe = Probe::default();
+                let bank = s.feet().offset(0, 0, side * 11);
+                let source = chamber(&mut w, bank, side, floor);
+                for length in [4, 4, 3] {
+                    assert!(!crate::speedcast::Speedcast::visible_lava(&s, &w, source));
+                    let moves = probe.leg(&s, &w, &stage, &trail, 0).unwrap();
+                    assert_eq!(moves.len(), length);
+                    assert_eq!(probe.lookout, Some(bank));
+                    for m in moves {
+                        assert_eq!(m.to, m.from.offset(0, 0, side));
+                        assert_eq!(m.kind, MoveKind::Traverse);
+                        assert!(m.place.is_none() && !m.breaks.contains(&source));
+                        land(&mut s, &mut w, &mut trail, &m);
+                    }
+                }
+                assert_eq!(s.feet(), bank);
+                assert_eq!(probe.flat, 3);
+                assert_eq!(crate::speedcast::Speedcast::visible_lava(&s, &w, source), floor == "lava");
+                let exit = trail.route(&s, &w).unwrap();
+                assert!(exit.last().unwrap().to.y > BANK_Y);
+                assert!(exit.iter().all(|m| m.place.is_none() && m.breaks.is_empty()));
+            }
+        }
+    }
+
+    #[test]
+    fn deep_gallery_can_plan_a_turn_but_never_commits_it_before_arriving() {
+        let (mut s, mut w, mut trail, stage) = mine_at(BANK_Y);
+        let start = s.feet();
+        let turn = start.offset(FLIGHT, 0, 0);
+        let bank = turn.offset(0, 0, 7);
+        chamber(&mut w, bank, 1, "lava");
+        let mut p = Probe::default();
+        let first = p.leg(&s, &w, &stage, &trail, 3).unwrap();
+        assert_eq!(p.lookout, Some(bank));
+        assert_eq!(p.end, Some(turn));
+        assert_eq!(first.len(), FLIGHT as usize);
+        for m in first {
+            assert_eq!(m.to, m.from.offset(1, 0, 0));
+            land(&mut s, &mut w, &mut trail, &m);
+        }
+        let mut preview = p.clone();
+        let next = preview.leg(&s, &w, &stage, &trail, 0).unwrap();
+        assert_eq!(next[0].to, turn.offset(0, 0, 1));
+        w.set(turn.offset(0, 0, 2), "water");
+        let revised = p.leg(&s, &w, &stage, &trail, 0).unwrap();
+        assert_ne!(revised[0].to, turn.offset(0, 0, 1));
+        assert_eq!(p.flat, 2);
+    }
+
+    #[test]
+    fn deep_window_requires_a_complete_dry_prefix_and_rechecks_every_handoff() {
+        for hazard in ["water", "lava", "gravel", "bedrock"] {
+            let (mut s, mut w, mut trail, stage) = mine_at(BANK_Y);
+            let start = s.feet();
+            let target = start.offset(0, 0, 12);
+            chamber(&mut w, target, 1, "lava");
+            let blocked = start.offset(0, 0, 7);
+            w.set(blocked, hazard);
+            let mut preview = Probe::default();
+            let bypass = preview.leg(&s, &w, &stage, &trail, 0).unwrap();
+            assert_eq!(bypass[0].to, start.offset(1, 0, 0), "{hazard}");
+            assert_eq!(preview.lookout, None);
+            w.set(blocked, "stone");
+            let mut p = Probe::default();
+            for m in p.leg(&s, &w, &stage, &trail, 0).unwrap() {
+                land(&mut s, &mut w, &mut trail, &m);
+            }
+            assert_eq!(p.lookout, Some(target));
+            w.set(blocked, hazard);
+            let revised = p.leg(&s, &w, &stage, &trail, 0).unwrap();
+            assert_eq!(p.lookout, None);
+            assert_ne!(revised[0].to.x, start.x);
+            assert!(revised.iter().all(|m| !m.breaks.contains(&blocked)));
+        }
+    }
+
+    #[test]
+    fn deep_window_ignores_hidden_fluids_narrow_tunnels_and_unfunded_chambers() {
+        for mode in ["sealed", "narrow", "cap", "far"] {
+            let (s, mut w, trail, mut stage) = mine_at(BANK_Y);
+            let start = s.feet();
+            let wall = start.offset(0, 0, if mode == "far" { 21 } else { 10 });
+            match mode {
+                "sealed" => w.set(wall, "lava"),
+                "narrow" => {
+                    for n in 1..=5 {
+                        for y in 0..=2 { w.set(wall.offset(0, y, n), "air"); }
+                    }
+                }
+                _ => {
+                    chamber(&mut w, wall, 1, "lava");
+                    if mode == "cap" { stage.set("lakeSearchLegs", 7); }
+                }
+            }
+            let mut probe = Probe::default();
+            let moves = probe.leg(&s, &w, &stage, &trail, 0).unwrap();
+            assert_eq!(moves[0].to, start.offset(1, 0, 0), "{mode}");
+            assert_eq!(probe.lookout, None, "{mode}");
+        }
+    }
+
+    #[test]
+    fn deep_stair_prefers_a_continuing_flight_before_entering_a_pocket() {
+        let (s, mut w, trail, stage) = mine_at(-37);
+        let start = s.feet();
+        let pit = start.offset(5, -6, 0);
+        w.set(pit, "air");
+        let moves = Probe::default().leg(&s, &w, &stage, &trail, 0).unwrap();
+        assert_eq!(moves.len(), FLIGHT as usize);
+        assert_eq!(moves[0].to, start.offset(0, -1, 1));
+        assert!(moves.iter().all(|m| m.kind == MoveKind::Descend && !m.breaks.contains(&pit)));
     }
 
     fn cavern(side: i32) -> (Snapshot, GridWorld, ReturnPath, Json, Probe) {

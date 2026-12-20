@@ -3,6 +3,54 @@
 use super::super::return_path::{self, dry_step};
 use super::*;
 
+// Compare the air space an already fundable gallery could expose. Require
+// a two-high, three-deep aperture with lateral space and extra headroom,
+// not a single air pocket, a narrow abandoned bore, or a fluid signature.
+// Never examine the chamber floor to pick a direction. The actual bank
+// survey still needs a live source ray from the grounded player.
+pub(super) fn window(w: &dyn BlockView, p: BlockPos, dx: i32, dz: i32) -> bool {
+    let air = |q| w.block(q).is_some_and(|b| b.is_air());
+    [(dx, dz), (dz, -dx), (-dz, dx)].into_iter().any(|(x, z)| {
+        let mid = p.offset(2 * x, 0, 2 * z);
+        air(mid.up().up())
+            && (1..=3).all(|n| {
+                let q = p.offset(n * x, 0, n * z);
+                air(q) && air(q.up())
+            })
+            && [-1, 1].into_iter().all(|side| {
+                let q = mid.offset(side * z, 0, -side * x);
+                air(q) && air(q.up())
+            })
+    })
+}
+
+// The first four cuts always follow the selected heading. Preview one
+// possible turn at the next handoff as well, so an off-axis chamber need
+// not sit exactly on the old stair bearing. No turn is stored or executed
+// until a fresh observation from that junction.
+pub(super) fn gallery_hint(
+    w: &dyn BlockView,
+    start: BlockPos,
+    dx: i32,
+    dz: i32,
+    reach: i32,
+) -> Option<(i32, (i32, i32))> {
+    let tip = start.offset(dx * FLIGHT, 0, dz * FLIGHT);
+    let straight = (1..=reach)
+        .find(|&n| window(w, start.offset(dx * n, 0, dz * n), dx, dz))
+        .map(|n| (n, (dx, dz)));
+    let end = straight.map_or(reach, |(n, _)| n - 1).min(3 * FLIGHT);
+    for n in FLIGHT + 1..=end {
+        for (x, z) in [(dz, -dx), (-dz, dx)] {
+            let at = tip.offset((n - FLIGHT) * x, 0, (n - FLIGHT) * z);
+            if window(w, at, x, z) {
+                return Some((n, (x, z)));
+            }
+        }
+    }
+    straight
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Look {
     path: Vec<BlockPos>,
