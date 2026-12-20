@@ -306,7 +306,7 @@ impl Combat {
         {
             return false;
         }
-        if matches!(s.dimension.as_str(), "the_end" | "minecraft:the_end") {
+        if matches!(s.dimension.as_str(), "the_end" | "minecraft:the_end" | "the_nether" | "minecraft:the_nether") {
             return self.prepare_ender_guard(s, w);
         }
         self.survival.ender = Default::default();

@@ -353,7 +353,8 @@ impl Combat {
                 } else if let Some(e) = s
                     .entity(id)
                     .filter(|e| e.alive && !protected(e, trust) && e.pos.distance(s.pos) < 16.0
-                        && (e.short_kind() != "enderman" || !matches!(s.dimension.as_str(), "the_end" | "minecraft:the_end")
+                        && (e.short_kind() != "enderman" || !matches!(s.dimension.as_str(),
+                            "the_end" | "minecraft:the_end" | "the_nether" | "minecraft:the_nether")
                             || s.automatic_threat(e)))
                 {
                     return Some(e);
@@ -379,6 +380,8 @@ impl Combat {
             && self.survival.walker_this_tick(s).is_some();
         let rim = hold_bank && self.survival.walker_this_tick(s)
             .and_then(|id|s.entity(id)).is_some_and(|e|e.short_kind()=="silverfish");
+        let ender = hold_bank && self.survival.walker_this_tick(s)
+            .and_then(|id|s.entity(id)).is_some_and(|e|e.short_kind()=="enderman");
         let mut c = self.decide(s, world, trust)?;
         if hold_bank {
             // The survival controller approved a stationary interception only.
@@ -387,11 +390,11 @@ impl Combat {
             self.nav.stop();
             self.w_tap = 0;
             self.movement = if rim { "guard_portal" }
-                else if matches!(s.dimension.as_str(), "the_end" | "minecraft:the_end") { "guard_enderman" }
+                else if ender { "guard_enderman" }
                 else { "guard_shore" };
-            // Holding Use on a selected eye can throw it while aiming at
-            // a mob. Only a melee weapon may accompany the offhand shield.
-            if rim && !s.held().is_some_and(|it|it.short().ends_with("_sword") || it.short().ends_with("_axe")) {
+            // A selected eye or flint and steel consumes Use before the
+            // shield. Wait for a confirmed melee slot before blocking.
+            if (rim || ender) && !s.held().is_some_and(|it|it.short().ends_with("_sword") || it.short().ends_with("_axe")) {
                 c.use_hold = false;
             }
             c.forward = 0.;

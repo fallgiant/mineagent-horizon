@@ -23,9 +23,9 @@ impl Combat {
         {
             return false;
         }
-        // The native adapter supplies the synced anger bit only in the
-        // End. Require that bit *and* evidence this is our attacker. The
-        // damage observation may last only one tick during knockback.
+        // In the End the hostility bit carries anger. In a warped forest
+        // the type alone says nothing, so automatic_threat also requires
+        // attribution from the current frame even after a recent hit.
         let watch = &mut self.survival.ender;
         let Some(t) = s.entities.iter().find(|e| {
             e.short_kind() == "enderman"
@@ -48,6 +48,12 @@ impl Combat {
             watch.contact = Some((t.id, t.uuid.clone(), s.tick));
         }
         let p = s.feet();
+        let nether = matches!(s.dimension.as_str(), "the_nether" | "minecraft:the_nether");
+        let safe = |q: BlockPos| {
+            w.block(q.down()).is_some_and(|b| b.full() && b.standable()
+                && !b.falls && b.fluid == crate::blocks::Fluid::None)
+                && [q, q.up()].into_iter().all(|a| w.block(a).is_some_and(|b| b.is_air()))
+        };
         if !s.on_ground
             || t.pos.distance_sqr(s.pos) > 4.5 * 4.5
             || (t.pos.y - s.pos.y).abs() > 1.
@@ -70,11 +76,11 @@ impl Combat {
                 .into_iter()
                 .all(|(x, z)| {
                     let q = p.offset(x, 0, z);
-                    w.block(q.down())
-                        .is_some_and(|b| b.full() && b.standable() && !b.falls && !b.dangerous)
-                        && [q, q.up()]
-                            .into_iter()
-                            .all(|a| w.block(a).is_some_and(|b| b.is_air()))
+                    // A warped hillside need not be a flat arena. Keep
+                    // the current footing strict. Only permit a dry step
+                    // either way beside it, with full knockback clearance.
+                    safe(q) || nether && q != p && (safe(q.up())
+                        || safe(q.down()) && w.block(q.up()).is_some_and(|b| b.is_air()))
                 })
             || s.entities.iter().any(|e| {
                 if e.id == t.id || !e.alive {
@@ -190,6 +196,40 @@ mod tests {
             guard |= c.use_hold;
         }
         assert!(guard && strikes >= 2, "guard={guard} strikes={strikes}");
+    }
+
+    #[test]
+    fn nether_guard_handles_dry_steps_and_releases_when_contact_ends() {
+        let (mut c, mut s, mut w) = iron();
+        s.dimension = "minecraft:the_nether".into();
+        s.inventory.swap(8, OFFHAND);
+        s.inventory[0] = Some(crate::snapshot::Item::new("stone_axe", 1));
+        s.inventory[7] = Some(crate::snapshot::Item::new("flint_and_steel", 1));
+        s.selected = 7;
+        let f = s.feet();
+        let low = f.offset(-1, -1, 0);
+        w.set(low, "air");
+        w.set(low.down(), "netherrack");
+        w.set(f.offset(1, 0, 0), "netherrack");
+        w.set(f.offset(0, 0, -1), "netherrack");
+        let mut bystander = s.entities[0].clone();
+        bystander.id = 24;
+        bystander.uuid = "24".into();
+        bystander.pos.x += 3.;
+        s.entities.push(bystander);
+        assert!(c.prepare_defense(&s, &w, 9.));
+        let controls = c.tick(&s, &w, &NoTrust).unwrap();
+        assert!(controls.sneak && !controls.moving() && !controls.use_hold);
+        s.attacker = None;
+        s.tick += 1;
+        assert!(!c.prepare_defense(&s, &w, 9.));
+        c.defense = Some((23, s.millis + 1000));
+        assert!(c.choose_target(&s, &NoTrust).is_none());
+        s.attacker = Some(23);
+        for bad in ["air", "lava", "magma_block", "gravel"] {
+            w.set(low.down(), bad);
+            assert!(!c.prepare_defense(&s, &w, 9.), "{bad}");
+        }
     }
 
     #[test]

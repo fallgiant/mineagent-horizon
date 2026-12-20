@@ -1065,10 +1065,49 @@ fn snapshot(st: &mut State, host: &mut dyn ClientHost) -> Snapshot {
         st.frame_serial = feed::serial();
     }
     if s.attacker.is_none() {
-        s.attacker = inferred_attacker(&s, st.last.as_ref());
+        s.attacker = inferred_attacker(&s, st.last.as_ref()).or_else(|| {
+            nether_enderman_attacker(&s, st.last.as_ref()?, fed.as_ref()?)
+        });
     }
     s.chat = std::mem::take(&mut st.chat_in);
     s
+}
+
+// The Nether uses static enemy types for route avoidance. Never infer a
+// hit from those flags. DATA_CREEPY alone can also mean anger at another
+// entity. Require an isolated melee hit and recheck the client anger bit
+// on every frame while preserving contact through shield blocks.
+fn nether_enderman_attacker(s: &Snapshot, last: &Snapshot, feed: &feed::Feed) -> Option<i32> {
+    if !s.in_world || !last.in_world || !s.integrated || !last.integrated || s.dead || last.dead || s.creative
+        || !s.pos.is_finite() || !matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether")
+        || last.dimension != s.dimension || last.tick.checked_add(1) != Some(s.tick)
+        || s.in_lava || s.on_fire || s.air <= 0
+        || s.players.iter().any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+    { return None; }
+    let mut candidate = None;
+    for e in &s.entities {
+        if e.is_player || e.short_kind() == "player" { return None; }
+        if !e.alive || e.pos.distance_sqr(s.pos) > 12. * 12. { continue; }
+        if e.short_kind() != "enderman" {
+            if e.hostile || e.fuse_lit || e.targeting_me
+                || matches!(e.short_kind(), "arrow" | "spectral_arrow" | "fireball" | "small_fireball" | "trident")
+            { return None; }
+            continue;
+        }
+        if !feed.mob_health.get(&(e.id as u32)).is_some_and(|&(hp, dying, angry, _)|
+            hp > 0. && !dying && angry) { continue; }
+        if candidate.is_some() || e.custom_named || e.tamed || !e.hostile || e.uuid.is_empty()
+            || !e.pos.is_finite() || e.pos.distance_sqr(s.pos) > 4.5 * 4.5
+        { return None; }
+        let prev = last.entity(e.id)?;
+        if prev.uuid != e.uuid || !prev.alive || prev.short_kind() != "enderman" { return None; }
+        let hit = s.hurt_time > 0 && s.health < last.health - 0.01 && last.fall_distance < 3.
+            && !last.in_lava && !last.on_fire
+            && e.pos.distance_sqr(s.pos) <= 3.25 * 3.25;
+        if hit || last.attacker == Some(e.id) { candidate = Some(e.id); }
+        else { return None; }
+    }
+    candidate
 }
 
 // The server may withhold last_attacker. Never let unrelated damage turn
@@ -1830,6 +1869,37 @@ mod tests {
         assert_eq!(t.peak_seq, [5, 3, 3]);
         assert_eq!(t.records.len(), 3);
         assert_eq!(t.records.last().unwrap().0, 104);
+    }
+
+    #[test]
+    fn solo_nether_anger_needs_a_hit_and_expires_when_contact_is_lost() {
+        let mut feed = feed::Feed::default();
+        let mut last = Snapshot { in_world:true, integrated:true, dimension:"minecraft:the_nether".into(),
+            health:20., air:300, ..Default::default() };
+        for id in [1,2] {
+            last.entities.push(EntityInfo {id, uuid:id.to_string(), kind:"minecraft:enderman".into(),
+                hostile:true, alive:true, pos:Vec3::new(id as f64, 0., 0.), ..Default::default()});
+            feed.mob_health.insert(id as u32, (40.,false,id == 1,false));
+        }
+        let mut s = last.clone();
+        s.tick += 1;
+        assert_eq!(nether_enderman_attacker(&s, &last, &feed), None);
+        s.health = 16.22;
+        s.hurt_time = 10;
+        assert_eq!(nether_enderman_attacker(&s, &last, &feed), Some(1));
+        feed.mob_health.get_mut(&2).unwrap().2 = true;
+        assert_eq!(nether_enderman_attacker(&s, &last, &feed), None);
+        feed.mob_health.get_mut(&2).unwrap().2 = false;
+        s.attacker = Some(1);
+        let mut next = s.clone();
+        next.tick += 1;
+        next.attacker = None;
+        assert_eq!(nether_enderman_attacker(&next, &s, &feed), Some(1));
+        next.players.push(("another".into(), "player".into()));
+        assert_eq!(nether_enderman_attacker(&next, &s, &feed), None);
+        next.players.clear();
+        feed.mob_health.get_mut(&1).unwrap().2 = false;
+        assert_eq!(nether_enderman_attacker(&next, &s, &feed), None);
     }
 
     #[test]
