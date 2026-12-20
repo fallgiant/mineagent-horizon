@@ -910,7 +910,19 @@ impl Brain {
         }
         // Eating and equipping have priority. With no safe food left,
         // packing can still release one slot for the next food pickup.
-        if !self.campaign_work_unsafe(s) && self.pack_supplies(&m.args, s, w) {
+        // A verified grid consumes two whole stacks. Resolve the same
+        // pinned plan once before packing to avoid discarding a third.
+        if replanned.is_none() && !urgent && !m.patrol && m.args.s("goal") == Some("dragon")
+            && m.args.b("creditsRun") == Some(true) && m.args.b("pinnedGather") == Some(true)
+            && s.count("diamond") == 3 && s.count("stick") == 2 && s.count("diamond_pickaxe") == 0
+            && (0..36).all(|i| s.item(i).is_some())
+        {
+            let view = self.mining.survey(s, w);
+            replanned = Some(crate::progression::plan(s, &view, &self.events, &m.args));
+        }
+        let packed_pick = !urgent && replanned.as_ref().and_then(|p| p.get("next"))
+            .is_some_and(|n| n.b("packedCraft") == Some(true));
+        if !packed_pick && !self.campaign_work_unsafe(s) && self.pack_supplies(&m.args, s, w) {
             m.phase = "packing";
             m.next = Json::obj().with("kind", "packing");
             if m.args.b("creditsRun") == Some(true) && s.feet().y < 48

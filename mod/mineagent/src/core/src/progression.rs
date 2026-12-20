@@ -3870,6 +3870,60 @@ pub(crate) fn quiet_zombified_group(s: &Snapshot, args: &Json) -> bool {
         })
 }
 
+fn packed_station_ready(s: &Snapshot) -> bool {
+    if !s.integrated || !s.in_world
+        || s.creative || s.dead || !s.on_ground || s.in_water || s.in_lava || s.on_fire
+        || s.inventory_pending || s.menu.is_some() || s.screen_open || s.using_item
+        || s.hurt_time > 0 || s.damage_taken > 0. || s.vehicle.is_some() || s.gliding
+        || s.entities.iter().any(|e| e.short_kind() == "player"
+            || e.alive && (e.hostile || e.targeting_me || e.fuse_lit) && e.pos.distance_sqr(s.pos) <= 144.)
+    {
+        return false;
+    }
+    true
+}
+
+fn single_plain_stack(s: &Snapshot, id: &str) -> Option<u32> {
+    let mut stacks = s.inventory.iter().take(36).flatten().filter(|it| it.id == id);
+    let it = stacks.next()?;
+    (stacks.next().is_none() && it.plain_stack && it.enchantments.is_empty()
+        && it.damage == 0 && it.max_damage == 0 && (1..=64).contains(&it.count)).then_some(it.count)
+}
+
+// Only admit one known grid. Both source slots empty before the workshop
+// checks the result. That leaves room even when the table is already
+// deployed or needs to be picked back up. Never rely on throwing gear out.
+fn pick_replaces_input(s: &Snapshot, next: &mut Json) -> bool {
+    const PICK: &str = "minecraft:diamond_pickaxe";
+    const DIAMOND: &str = "minecraft:diamond";
+    const STICK: &str = "minecraft:stick";
+    if next.s("tool") != Some("crafting.craft") || next.s("recipe") != Some(PICK)
+        || !packed_station_ready(s)
+        || single_plain_stack(s, "minecraft:crafting_table") != Some(1)
+        || single_plain_stack(s, DIAMOND) != Some(3) || single_plain_stack(s, STICK) != Some(2)
+    {
+        return false;
+    }
+    let Some(job) = next.get_mut("arguments") else { return false; };
+    if job.s("item") != Some(PICK) || job.i("count") != Some(1) || job.get("items").is_some()
+        || job.b("autoCraftingTable") != Some(true) || job.b("cleanupPlacedTable") != Some(true)
+        || job.s("recipeId").is_some_and(|id| id != PICK)
+    {
+        return false;
+    }
+    let Some(r) = workshop::find_recipe(s, PICK) else { return false; };
+    let cells = [DIAMOND, DIAMOND, DIAMOND, STICK, STICK];
+    if r.id != PICK || r.result_count != 1 || (r.width, r.height) != (3, 3)
+        || r.ingredients.len() != cells.len() || !r.ingredients.iter().zip(cells)
+            .all(|(opts, id)| opts.len() == 1 && normalize(&opts[0]) == id)
+    {
+        return false;
+    }
+    job.set("recipeId", PICK);
+    next.set("packedCraft", true);
+    true
+}
+
 // Deploying one private furnace frees its own slot. A single complete
 // meal stack then moves into the empty input and is consumed one-for-one.
 // Its slot receives the cooked food, the fuel slot takes any leftovers,
@@ -3877,13 +3931,7 @@ pub(crate) fn quiet_zombified_group(s: &Snapshot, args: &Json) -> bool {
 // assume partial, split, mixed or container-returning loads balance out.
 // The workshop still verifies actual space before each extraction.
 fn meal_replaces_input(s: &Snapshot, next: &Json) -> bool {
-    if next.s("tool") != Some("furnace.smelt") || !s.integrated || !s.in_world
-        || s.creative || s.dead || !s.on_ground || s.in_water || s.in_lava || s.on_fire
-        || s.inventory_pending || s.menu.is_some() || s.screen_open || s.using_item
-        || s.hurt_time > 0 || s.damage_taken > 0. || s.vehicle.is_some() || s.gliding
-        || s.entities.iter().any(|e| e.short_kind() == "player"
-            || e.alive && (e.hostile || e.targeting_me || e.fuse_lit) && e.pos.distance_sqr(s.pos) <= 144.)
-    {
+    if next.s("tool") != Some("furnace.smelt") || !packed_station_ready(s) {
         return false;
     }
     let Some(job) = next.get("arguments") else { return false; };
@@ -3896,14 +3944,8 @@ fn meal_replaces_input(s: &Snapshot, next: &Json) -> bool {
     {
         return false;
     }
-    let plain = |id: &str| {
-        let mut stacks = s.inventory.iter().take(36).flatten().filter(|it| it.id == id);
-        let it = stacks.next()?;
-        (stacks.next().is_none() && it.plain_stack && it.enchantments.is_empty()
-            && it.damage == 0 && it.max_damage == 0 && (1..=64).contains(&it.count)).then_some(it.count)
-    };
-    plain("minecraft:furnace") == Some(1) && plain(raw) == Some(count as u32)
-        && plain(fuel).zip(workshop::burn_ticks(fuel))
+    single_plain_stack(s, "minecraft:furnace") == Some(1) && single_plain_stack(s, raw) == Some(count as u32)
+        && single_plain_stack(s, fuel).zip(workshop::burn_ticks(fuel))
             .is_some_and(|(n, ticks)| n * ticks >= count as u32 * 200)
 }
 
@@ -4473,8 +4515,9 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     if next.s("tool").is_some_and(|tool| tool != "player.eat")
         && s.inventory.len() >= 36
         && s.inventory.iter().take(36).all(Option::is_some)
-        && !(solo_miner && stage == "food" && args.b("creditsRun") == Some(true)
-            && survey.can_cast && meal_replaces_input(s, &next))
+        && !(solo_miner && args.b("creditsRun") == Some(true) && survey.can_cast
+            && (stage == "food" && meal_replaces_input(s, &next)
+                || stage == "eyes" && pick_replaces_input(s, &mut next)))
     {
         let output = next.get("verify").and_then(Json::as_array).and_then(|a| a.first());
         if !output.is_some_and(|check| check.s("item").is_some_and(|id| {

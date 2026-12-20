@@ -3527,6 +3527,73 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn full_survival_pack_crafts_the_pick_and_recovers_the_table_without_discarding() {
+        // I6 after the third diamond pickup. No empty main slots or offhand.
+        let mut b = Bench::new();
+        for (i, (id, count)) in [
+            ("egg", 1), ("stone_axe", 1), ("iron_pickaxe", 1), ("black_wool", 1),
+            ("cooked_mutton", 2), ("cobblestone", 64), ("water_bucket", 1), ("bucket", 1),
+            ("stone_pickaxe", 1), ("wooden_pickaxe", 1), ("granite", 40), ("dirt", 64),
+            ("feather", 2), ("crafting_table", 1), ("cobblestone", 64), ("water_bucket", 1),
+            ("diorite", 8), ("tuff", 4), ("wheat_seeds", 1), ("furnace", 2),
+            ("andesite", 37), ("gravel", 2), ("cobblestone", 64), ("cobblestone", 64),
+            ("dirt", 58), ("white_wool", 2), ("rotten_flesh", 1), ("mutton", 2),
+            ("cobblestone", 64), ("leaf_litter", 5), ("oak_log", 1), ("oak_planks", 1),
+            ("cobbled_deepslate", 36), ("stick", 2), ("flint_and_steel", 1), ("diamond", 3),
+            ("iron_boots", 1), ("iron_leggings", 1), ("iron_chestplate", 1), ("iron_helmet", 1),
+            ("shield", 1),
+        ].into_iter().enumerate() {
+            b.sim.give(i, id, count);
+        }
+        b.sim.selected = 2;
+        let id = "minecraft:diamond_pickaxe";
+        let diamond = "minecraft:diamond";
+        let stick = "minecraft:stick";
+        b.recipes = Arc::new(vec![recipe(id, id, 1, &[diamond, diamond, diamond, stick, stick], 3, 3)]);
+        let mut before = b.snapshot();
+        before.integrated = true;
+        assert!(!can_accept(&before, &Item::new(id, 1)));
+        let args = Json::obj().with("goal", "dragon").with("creditsRun", true)
+            .with("freshWorld", true).with("pinnedGather", true).with("allowBreak", true)
+            .with("surveyLakes", false).with("discardSurplus", false);
+        let events = crate::agent::EventStore::new("qa".into());
+        let plan = |s: &Snapshot, a: &Json| crate::progression::plan(s, &b.sim.world, &events, a);
+        let result = plan(&before, &args);
+        let next = result.get("next").unwrap();
+        assert_eq!(next.s("tool"), Some("crafting.craft"), "{result}");
+        assert_eq!(next.b("packedCraft"), Some(true));
+        let job = next.get("arguments").unwrap().clone();
+        assert_eq!(job.s("recipeId"), Some(id));
+        for flag in ["allowBreak", "allowPlace", "freshWorld", "creditsRun"] {
+            let denied = plan(&before, &args.clone().with(flag, false));
+            assert_ne!(denied.get("next").unwrap().s("tool"), Some("crafting.craft"), "{flag}: {denied}");
+        }
+        for case in ["partial", "custom", "pending", "alternative"] {
+            let mut changed = before.clone();
+            match case {
+                "partial" => changed.inventory[35].as_mut().unwrap().count = 4,
+                "custom" => changed.inventory[33].as_mut().unwrap().plain_stack = false,
+                "pending" => changed.inventory_pending = true,
+                _ => Arc::make_mut(&mut changed.recipes)[0].ingredients[1].push("minecraft:stone".into()),
+            }
+            let denied = plan(&changed, &args);
+            assert_eq!(denied.get("next").unwrap().s("kind"), Some("make_room"), "{case}: {denied}");
+        }
+        let mut ws = Workshop::default();
+        start(&mut b, &mut ws, "crafting.craft", job).unwrap();
+        let (ok, receipt) = b.run(&mut ws, 1000);
+        assert!(ok && b.stations.is_empty(), "{receipt}");
+        let after = b.snapshot();
+        assert_eq!(after.count(id), 1);
+        assert_eq!(after.count(diamond) + after.count(stick), 0);
+        for it in before.inventory.iter().flatten() {
+            if !matches!(it.short(), "diamond" | "stick") {
+                assert_eq!(after.count(&it.id), before.count(&it.id), "{}", it.id);
+            }
+        }
+    }
+
+    #[test]
     fn full_survival_pack_cooks_the_only_chicken_and_recovers_every_other_stack() {
         // H7 after picking up an egg and a chicken. The only partial
         // cobblestone stack is in the hotbar and must remain protected.
