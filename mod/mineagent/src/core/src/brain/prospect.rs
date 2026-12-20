@@ -663,7 +663,7 @@ pub(super) fn survey(
                                 | "diorite"
                                 | "tuff"
                                 | "calcite"
-                        ) && !(tier == 2 && descend && remaining > 6
+                        ) && !(tier >= 2 && descend && remaining > 6
                             && matches!(b.id.as_str(), "sulfur" | "cinnabar")
                             && b.full() && b.standable() && b.breakable() && !b.avoid_break
                             && b.fluid == crate::blocks::Fluid::None)
@@ -922,6 +922,9 @@ mod tests {
             }
             let s = sim.snapshot();
             assert!(route(&s, &sim.world, IRON, false, 0).is_none());
+            sim.give(1, "iron_pickaxe", 1);
+            let deep = route(&sim.snapshot(), &sim.world, &["diamond_ore"], true, 0);
+            assert_eq!(deep.is_some(), mineral != "potent_sulfur");
             let route = route(&s, &sim.world, IRON, true, 0);
             if mineral == "potent_sulfur" {
                 assert!(route.is_none());
