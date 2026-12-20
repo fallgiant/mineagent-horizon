@@ -4,7 +4,7 @@ pub(crate) mod clearance;
 mod cycle;
 mod doors;
 mod fortress;
-pub(crate) use fortress::ranged::{HUNT_BOW, kit as blaze_kit, recoil_clear as blaze_recoil_clear, route as blaze_route};
+pub(crate) use fortress::ranged::{HUNT_BOW, kit as blaze_kit, can_watch as blaze_can_watch, recoil_clear as blaze_recoil_clear, route as blaze_route};
 pub(crate) use fortress::farm::trench::{BANK as BLAZE_BANK, stationary as blaze_bank};
 mod gallery;
 pub(crate) use fortress::outbound_leg;
@@ -1112,6 +1112,7 @@ pub struct Endgame {
     fortress_hint: Option<BlockPos>,
     blaze_farm: Option<fortress::farm::Farm>,
     next_blaze_bow: u64,
+    blaze_volley: Option<fortress::ranged::VolleyStart>,
     blaze_flank: Option<(String, u64, u8)>,
     next_cage_probe: u64,
     next_deck_defense: u64,
@@ -2962,6 +2963,7 @@ impl Endgame {
 
     fn record_hunt(&mut self, s: &Snapshot, kind: &'static str, step: &Step) -> Option<()> {
         let target = s.entity_by_uuid(step.1.s("uuid")?)?;
+        self.blaze_volley = None;
         self.hunt = Some(Hunt {
             dimension: s.dimension.clone(),
             kind,
@@ -3103,6 +3105,9 @@ impl Endgame {
         if let Some(old) = self.hunt.take()
             && old.kind == kind && old.dimension == s.dimension
         {
+            if kind == "blaze" && let Some(step) = self.flank_after_hit(s, w, &old) {
+                return Some(step);
+            }
             if s.entity_by_uuid(&old.uuid).is_some_and(|e| e.alive && e.health != Some(0.)) {
                 let delay = if kind == "blaze" && self.blaze_farm.as_ref()
                     .is_some_and(|farm| farm.released(&old.uuid)) { 60 } else { 600 };

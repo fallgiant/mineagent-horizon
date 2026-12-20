@@ -237,6 +237,12 @@ fn adjacent_step(s: &Snapshot, w: &dyn BlockView, drop: Vec3) -> Option<Step> {
 }
 
 fn ready(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
+    e.vel.horizontal_length() <= 0.20 && e.vel.y.abs() <= 0.4 && can_watch(s, w, e)
+}
+
+// A moving blaze can be watched behind a shield. Drawing or releasing
+// still needs the stricter speed bounds and the full recoil lane.
+pub(crate) fn can_watch(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
     if s.dimension.trim_start_matches("minecraft:") != "the_nether"
         || !s.in_world
         || !s.integrated
@@ -265,8 +271,6 @@ fn ready(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
         || !(1.6..=2.).contains(&e.height)
         || !e.pos.is_finite()
         || !e.vel.is_finite()
-        || e.vel.horizontal_length() > 0.20
-        || e.vel.y.abs() > 0.4
         || !(6.5..=21.).contains(&s.pos.distance(e.pos))
         || s.players
             .iter()
@@ -347,7 +351,54 @@ pub(crate) fn route(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo, full: bool)
     }
 }
 
+fn clear_for_volley(s: &Snapshot) -> bool {
+    !s.entities
+        .iter()
+        .any(|o| o.alive && matches!(o.short_kind(), "small_fireball" | "arrow" | "fireball"))
+        && s.inventory.iter().take(36).any(|it| {
+            it.as_ref()
+                .is_none_or(|i| i.short() == "blaze_rod" && i.count < 64)
+        })
+}
+
+pub(in crate::endgame) struct VolleyStart {
+    uuid: String,
+    id: i32,
+    tick: u64,
+    arrows: u32,
+    health: f32,
+}
+
 impl Endgame {
+    // Do not blacklist a wounded blaze for 30 seconds just because
+    // knockback has made the previous angle unsafe. Consume the evidence
+    // once and authorize only a normal, independently validated flank.
+    pub(in crate::endgame) fn flank_after_hit(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        old: &Hunt,
+    ) -> Option<Step> {
+        let prior = self.blaze_volley.take()?;
+        let e = s.entity_by_uuid(&old.uuid)?;
+        if old.uuid != prior.uuid
+            || e.id != prior.id
+            || old.confirmed_death
+            || s.tick.checked_sub(prior.tick)? > 185
+            || !(1..=3).contains(&prior.arrows.checked_sub(s.count("arrow"))?)
+            || !e.health.is_some_and(|hp| hp > 0. && hp < prior.health)
+            || s.count("blaze_rod") != old.stock
+            || kit(s).is_none()
+            || s.using_item && !s.blocking
+            || !clear_for_volley(s)
+        {
+            return None;
+        }
+        let step = self.ranged_flank(s, w, e)?;
+        self.next_blaze_bow = s.tick.saturating_add(5);
+        Some(step)
+    }
+
     pub(in crate::endgame) fn bow_hunt(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
         // Campaign marks the new leg as blaze_intercept, preventing
         // repeated interruption of a flank during the same walk.
@@ -376,13 +427,7 @@ impl Endgame {
                 .cooldown
                 .as_ref()
                 .is_some_and(|(uuid, t)| uuid == &e.uuid && s.tick < *t)
-            || s.entities.iter().any(|o| {
-                o.alive && matches!(o.short_kind(), "small_fireball" | "arrow" | "fireball")
-            })
-            || !s.inventory.iter().take(36).any(|it| {
-                it.as_ref()
-                    .is_none_or(|i| i.short() == "blaze_rod" && i.count < 64)
-            })
+            || !clear_for_volley(s)
         {
             return None;
         }
@@ -399,6 +444,13 @@ impl Endgame {
         );
         self.record_hunt(s, "blaze", &step)?;
         self.arm_blaze(s, w, &step);
+        self.blaze_volley = e.health.map(|health| VolleyStart {
+            uuid: e.uuid.clone(),
+            id: e.id,
+            tick: s.tick,
+            arrows: s.count("arrow"),
+            health,
+        });
         self.next_blaze_bow = s.tick.saturating_add(200);
         Some(step)
     }
@@ -829,6 +881,120 @@ mod tests {
             s.entities.pop();
             w.set(at.down(), "lava");
             assert!(rim_pickup(&s, &w, drop).is_none());
+        }
+    }
+
+    #[test]
+    fn confirmed_shot_guards_through_recoil_then_rechecks_the_firing_lane() {
+        for outcome in ["settled", "moving", "threat"] {
+            let (mut b, _, mut s, w) = drawing();
+            for _ in 1..=22 {
+                advance(&mut s);
+                b.tick(&s, &w);
+            }
+            s.using_item = false;
+            s.inventory[2].as_mut().unwrap().count -= 1;
+            s.entities[0].health = Some(12.);
+            s.entities[0].vel = Vec3::new(0., 0.3, 0.32);
+            advance(&mut s);
+            let c = b.tick(&s, &w);
+            assert_eq!(c.select, Some(0));
+            assert!(!c.use_hold);
+            s.selected = 0;
+            advance(&mut s);
+            let c = b.tick(&s, &w);
+            assert!(c.use_hold && c.pitch == Some(-75.));
+            if outcome == "settled" {
+                s.entities[0].vel = Vec3::new(0., 0., 0.);
+            }
+            if outcome == "threat" {
+                s.entities.push(EntityInfo {
+                    id: 91,
+                    kind: "piglin_brute".into(),
+                    alive: true,
+                    hostile: true,
+                    pos: s.pos,
+                    ..Default::default()
+                });
+                advance(&mut s);
+                b.tick(&s, &w);
+                assert!(b.combat.order.is_none());
+                continue;
+            }
+            for _ in 3..26 {
+                advance(&mut s);
+                let c = b.tick(&s, &w);
+                assert!(c.select.is_none() && !c.attack_click && c.forward == 0. && c.strafe == 0.);
+            }
+            advance(&mut s);
+            let c = b.tick(&s, &w);
+            assert_eq!(c.select, (outcome == "settled").then_some(1));
+            assert_eq!(b.combat.order.is_some(), outcome == "settled");
+        }
+    }
+
+    #[test]
+    fn a_wounded_blaze_at_the_rim_permits_only_a_rechecked_flank() {
+        for case in [
+            "hit",
+            "miss",
+            "no_spend",
+            "other",
+            "expired",
+            "projectile",
+            "threat",
+        ] {
+            let (mut s, mut w) = field();
+            for x in -4..=9 {
+                for z in 6..=17 {
+                    w.set(BlockPos::new(x, 63, z), "nether_bricks");
+                }
+                for z in 18..=21 {
+                    w.set(BlockPos::new(x, 63, z), "lava");
+                }
+            }
+            s.pos = Vec3::new(-1.5, 64., 0.5);
+            s.entities[0].pos = Vec3::new(0.5, 64., 12.5);
+            let mut policy = Endgame::default();
+            assert_eq!(policy.bow_acquire(&s, &w).unwrap().0, "combat.start_entity");
+            s.tick += if case == "expired" { 186 } else { 55 };
+            s.entities[0].pos = Vec3::new(0.5, 64., 16.95);
+            if case != "miss" {
+                s.entities[0].health = Some(12.);
+            }
+            if case != "no_spend" {
+                s.inventory[2].as_mut().unwrap().count -= 1;
+            }
+            if case == "other" {
+                s.entities[0].id += 1;
+            }
+            if case == "projectile" || case == "threat" {
+                s.entities.push(EntityInfo {
+                    id: 90,
+                    kind: if case == "threat" {
+                        "piglin_brute"
+                    } else {
+                        "small_fireball"
+                    }
+                    .into(),
+                    pos: s.pos,
+                    hostile: true,
+                    alive: true,
+                    ..Default::default()
+                });
+            }
+            assert!(!recoil_clear(&s, &w, &s.entities[0]));
+            if case == "hit" {
+                let (tool, args) = policy.acquire(&s, &w, "blaze").unwrap();
+                assert_eq!(tool, "baritone.goto");
+                assert_eq!(args.b("allowBreak"), Some(false));
+                assert_eq!(args.b("allowPlace"), Some(false));
+                assert!(policy.hunt.is_none() && policy.cooldown.is_none());
+            } else {
+                let old = policy.hunt.take().unwrap();
+                assert!(policy.flank_after_hit(&s, &w, &old).is_none(), "{case}");
+                assert!(policy.blaze_volley.is_none());
+            }
         }
     }
 

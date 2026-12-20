@@ -1,7 +1,7 @@
 //! A checked, stationary volley. No inference of a release from elapsed
 //! time or target damage: only count a newly consumed ordinary arrow.
 use super::*;
-use crate::endgame::{HUNT_BOW, blaze_kit, blaze_route};
+use crate::endgame::{HUNT_BOW, blaze_can_watch, blaze_kit, blaze_route};
 
 #[derive(Default)]
 pub(super) struct HuntBow {
@@ -111,12 +111,24 @@ impl Combat {
             return Some(self.end_hunt_draw(s, "blaze_kit_changed"));
         };
         h.guard = Some(guard);
-        if !blaze_route(s, w, e, false) {
-            return Some(self.end_hunt_draw(s, "blaze_lane_changed"));
-        }
         let shot = super::incoming(s, w);
+        if !blaze_route(s, w, e, false) {
+            // Hits knock a hovering blaze out of the firing envelope.
+            // Guard briefly through recoil and an incoming burst, but
+            // never start a draw until the real route is clear again.
+            if h.draw.is_some()
+                || h.spent == 0
+                || h.release.is_some()
+                || s.tick >= h.next.saturating_add(42)
+                || s.tick >= h.next.saturating_add(16) && shot.is_none() && s.tick >= h.cover
+                || !blaze_can_watch(s, w, e)
+            {
+                return Some(self.end_hunt_draw(s, "blaze_lane_changed"));
+            }
+            h.cover = h.cover.max(h.next.saturating_add(16));
+        }
         if shot.is_some() {
-            h.cover = s.tick.saturating_add(14);
+            h.cover = h.cover.max(s.tick.saturating_add(14));
         }
         if s.tick < h.cover {
             self.state = "blaze_volley_guard";
