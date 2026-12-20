@@ -10,6 +10,8 @@ Use --turn all for four sequential fresh worlds (increase the outer deadline to 
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from threading import Event
 import math
 import os
 from pathlib import Path
@@ -210,6 +212,66 @@ def observed_recovery(prior, row):
             and prior["items"].get("water_bucket") == row["items"].get("water_bucket") == 1)
 
 
+def wet_donors(turn):
+    """One atomic terrain read, restricted to the two layers behind the rim."""
+    blocks = mq.ctl("blocks", *box(turn, (0,-1,1), (3,0,5)), timeout=3)["blocks"]
+    cells = {}
+    for x,y,z,state,*_ in blocks:
+        check((x,y,z) not in cells, "Conflicting donor observation")
+        cells[x,y,z] = state.partition("[")[0].removeprefix("minecraft:")
+    cobble = select(cells, "cobblestone")
+    wet = {((x,y,z), (x,y+1,z)) for x,y,z in cobble if cells.get((x,y+1,z)) == "water"}
+    return cobble, wet
+
+
+@contextmanager
+def cooling_window(turn, previous, scale):
+    # The full input / epoch / inventory audit spans 30-45 accelerated ticks.
+    # Sample only while it runs, after a guarded Overworld scene and before
+    # the next full read. A level switch or missing closing guard voids it.
+    pairs = set()
+    if (scale <= 1 or previous.get("shoreReadTick") is None
+            or previous["dim"] != stair.OVER or previous["gate"]
+            or previous["items"].get("cobblestone",0) or len(previous["cooled"]) < 9):
+        yield pairs
+        return
+    stop = Event()
+
+    def sample():
+        witnessed = set()
+        for _ in range(16):
+            if stop.is_set():
+                break
+            cobble, wet = wet_donors(turn)
+            witnessed = {pair for pair in witnessed if pair[0] in cobble} | wet
+            if stop.wait(.015):
+                break
+        return witnessed
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(sample)
+        try:
+            yield pairs
+        finally:
+            stop.set()
+        pairs.update(pending.result())
+
+
+def confirmed_donors(prior, row):
+    window = row.get("donorWindow")
+    if not window:
+        return set()
+    start = prior.get("shoreReadTick")
+    end = row.get("shoreReadTick")
+    check(type(start) is int and type(end) is int
+          and prior["dim"] == row["dim"] == stair.OVER
+          and start == window["since"] <= row["tick"] <= end == window["through"]
+          and start < end, "Invalid donor observation window")
+    final = set(map(tuple, window["stillCobble"]))
+    return {tuple(p) for p,q in window["wetPairs"]
+            if tuple(p) in final and tuple(q) == (p[0],p[1]+1,p[2])}
+
+
 def scaffold_counts(turn, frames, case="standard"):
     # A flowing lava cell can turn to cobble after every block in the
     # hotbar has already been spent. Never discount a plug or an ambiguous
@@ -232,6 +294,8 @@ def scaffold_counts(turn, frames, case="standard"):
         if (stock == row["items"].get("cobblestone", 0) and (not stock or same_clicks)
                 and prior["items"].get("dirt", 0) == row["items"].get("dirt", 0)):
             new = current - set(map(tuple, prior["scaffold"]))
+            if not stock:
+                generated.update(new & potential & confirmed_donors(prior, row))
             wet = set(map(tuple, prior["water"])) | set(map(tuple, row["water"]))
             generated.update(p for p in new & potential if any(
                 sum(abs(a-b) for a,b in zip(p,q)) <= 1 for q in wet))
@@ -530,9 +594,9 @@ def fan_observe(turn,row):
     return cells,start["dimension"]
 
 
-def shore_read(turn,case,row,previous,cursors,changes,paired=None, no_shovel=False):
+def shore_read(turn,case,row,previous,cursors,changes,paired=None, no_shovel=False, cooling=False):
     cells,dimension = paired if paired is not None else (observe(turn),stair.OVER)
-    if no_shovel or case in ("grade","fan"):
+    if no_shovel or cooling or case in ("grade","fan"):
         # The initial player sample can precede the dimension change while
         # the terrain read already refers to the Nether. Never interpret
         # that read as a missing Overworld obstruction or evidence of entry.
@@ -564,7 +628,11 @@ def shore_read(turn,case,row,previous,cursors,changes,paired=None, no_shovel=Fal
                 position=player.get("position"), yaw=player.get("yaw"), pitch=player.get("pitch"),
                 sneaking=player.get("sneaking"), grounded=player.get("on_ground"),
                 pickKind=pick.get("kind"), block=pick.get("block"), mining=end.get("mining"))
-    return read_scene(turn,cells,case)
+    scene = read_scene(turn,cells,case)
+    if "donorWindow" in row:
+        row["donorWindow"].update(through=row["shoreReadTick"],
+            stillCobble=sorted(select(cells, "cobblestone") & pool(turn, case)))
+    return scene
 
 
 def trial(proc, epoch, turn, case="standard", no_shovel=False):
@@ -583,22 +651,27 @@ def trial(proc, epoch, turn, case="standard", no_shovel=False):
     check(mq.call("agent.campaign_start", **POLICY)["active"] is True, "Campaign refused")
     try:
         while time.monotonic()-began < POLICY["seconds"]-5:
-            time.sleep(.06 / scale)
-            row = stair.sample(proc, epoch, True)
-            stair.audit(cursors, changes)
-            if row is None:
-                continue
-            check(row["tick"] - first["tick"] <= (POLICY["seconds"]-5)*20,
-                  "Exceeded in-game entry budget")
-            row["seconds"] = round(time.monotonic()-began, 3)
-            if case!="fan" or row["dim"]!=stair.OVER:
-                row["items"] = field.counts()
+            with cooling_window(turn,rows[-1],scale) as wet_pairs:
+                time.sleep(.06 / scale)
+                row = stair.sample(proc, epoch, True)
+                stair.audit(cursors, changes)
+                if row is None:
+                    continue
+                check(row["tick"] - first["tick"] <= (POLICY["seconds"]-5)*20,
+                      "Exceeded in-game entry budget")
+                row["seconds"] = round(time.monotonic()-began, 3)
+                if case!="fan" or row["dim"]!=stair.OVER:
+                    row["items"] = field.counts()
+                if row["dim"] == stair.OVER:
+                    status = mq.call("agent.campaign_status")
+                    row["compactEdgeTrace"] = status.get("compactEdgeTrace")
+                    result = status.get("lastResult") or {}
             if row["dim"] == stair.OVER:
-                status = mq.call("agent.campaign_status")
-                row["compactEdgeTrace"] = status.get("compactEdgeTrace")
-                result = status.get("lastResult") or {}
+                if wet_pairs:
+                    row["donorWindow"] = dict(since=rows[-1]["shoreReadTick"], wetPairs=sorted(wet_pairs))
                 paired = fan_observe(turn,row) if case=="fan" else None
-                scene = shore_read(turn,case,row,rows[-1],cursors,changes,paired,no_shovel)
+                scene = shore_read(turn,case,row,rows[-1],cursors,changes,paired,no_shovel,
+                                   cooling=bool(wet_pairs) or (scale>1 and not row["items"].get("cobblestone")))
                 if scene is None:
                     continue
                 row.update(scene, phase=status["phase"], plan=result.get("next") or {})

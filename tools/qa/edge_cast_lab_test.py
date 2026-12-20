@@ -405,6 +405,80 @@ class EdgeCast(unittest.TestCase):
             for change in [dict(items={"cobblestone":1}), dict(water=[]), dict(items={"dirt":1})]:
                 self.assertEqual(lab.scaffold_counts(turn, [dict(before, **change), after]), (2, 0))
 
+    def test_accelerated_donor_reads_require_simultaneous_water_and_cobble(self):
+        for turn in range(4):
+            point = lab.at(turn,3,-1,2)
+            above = lab.at(turn,3,0,2)
+            raw = [[*point, "minecraft:cobblestone"], [*above, "minecraft:water[level=5]"]]
+            with patch.object(lab.mq,"ctl",return_value=dict(blocks=raw)) as ctl:
+                self.assertEqual(lab.wet_donors(turn), ({point},{(point,above)}))
+                ctl.assert_called_once_with("blocks", *lab.box(turn,(0,-1,1),(3,0,5)), timeout=3)
+                raw[0][-1] = "minecraft:dirt"
+                self.assertEqual(lab.wet_donors(turn), (set(),set()))
+                raw.append([*point,"minecraft:cobblestone"])
+                with self.assertRaisesRegex(RuntimeError,"Conflicting"):
+                    lab.wet_donors(turn)
+
+    def test_transient_donor_witness_never_survives_a_removed_block(self):
+        previous = dict(shoreReadTick=100,dim=lab.stair.OVER,items={},gate=[],cooled=[None]*10)
+        p, q = lab.at(0,0,-1,1), lab.at(0,0,0,1)
+        for remains in (True, False):
+            seen = lab.Event()
+            def probe(turn):
+                if not seen.is_set() and read.call_count == 1:
+                    return {p}, {(p,q)}
+                seen.set()
+                return ({p} if remains else set()), set()
+            with patch.object(lab,"wet_donors",side_effect=probe) as read:
+                with lab.cooling_window(0,previous,5) as pairs:
+                    self.assertTrue(seen.wait(2))
+                self.assertEqual(pairs,{(p,q)} if remains else set())
+        with patch.object(lab,"wet_donors") as read:
+            for row,rate in [(previous,1), (dict(previous,items={"cobblestone":1}),5),
+                             (dict(previous,shoreReadTick=None),5), (dict(previous,gate=[p]),5)]:
+                with lab.cooling_window(0,row,rate) as pairs:
+                    self.assertFalse(pairs)
+            read.assert_not_called()
+
+    def test_accelerated_donor_window_keeps_full_mould_and_inventory_guards(self):
+        for turn in range(4):
+            point, above = lab.at(turn,3,-1,2), lab.at(turn,3,0,2)
+            rim = lab.at(turn,2,-1,0)
+            before = dict(items={},dim=lab.stair.OVER,shoreReadTick=820,water=[],scaffold=[])
+            window = dict(since=820,wetPairs=[(point,above),(rim,lab.at(turn,2,0,0))])
+            after = dict(before,tick=829,donorWindow=window)
+            cells = {point:"cobblestone",rim:"cobblestone"}
+            end = dict(world=lab.lab.WORLD,gamemode="survival",ticks=855,dimension=lab.stair.OVER)
+            with patch.object(lab.mq,"ctl",return_value=end):
+                after.update(lab.shore_read(turn,"standard",after,before,{},[],
+                                            (cells,lab.stair.OVER),cooling=True))
+            self.assertEqual(lab.scaffold_counts(turn,[before,after]), (1,1))
+            for altered in [dict(after,items={"dirt":1}), dict(after,items={"cobblestone":1}),
+                            dict(after,donorWindow=dict(window,stillCobble=[])),
+                            dict(after,donorWindow=dict(window,wetPairs=[(point,lab.at(turn,3,0,1))]))]:
+                self.assertEqual(lab.scaffold_counts(turn,[before,altered]),(2,0))
+            for changed in [dict(after,shoreReadTick=854),dict(after,dim=lab.stair.NETHER),
+                            dict(after,tick=819),dict(after,donorWindow=dict(window,since=821))]:
+                with self.assertRaisesRegex(RuntimeError,"Invalid donor"):
+                    lab.scaffold_counts(turn,[before,changed])
+
+    def test_transient_water_does_not_extend_the_mould_budget(self):
+        turn,rows,changes,events=evidence()
+        _,live,lit,_=rows
+        live["items"].pop("cobblestone")
+        lit["items"].pop("cobblestone")
+        live.update(shoreReadTick=75)
+        cells = [lab.at(0,x,y,-1) for x in range(5) for y in range(3)]
+        p = lab.at(0,3,-1,2)
+        lit.update(scaffold=cells[:14]+[p],shoreReadTick=420,
+                   donorWindow=dict(since=75,through=420,wetPairs=[(p,lab.at(0,3,0,2))],stillCobble=[p]))
+        self.assertEqual(lab.verify(turn,rows,changes,events)["peakScaffold"],14)
+        for extra in (cells[-1],lab.at(0,0,0,-5)):
+            lit["scaffold"].append(extra)
+            with self.assertRaisesRegex(RuntimeError,"Excessive or distant"):
+                lab.verify(turn,rows,changes,events)
+            lit["scaffold"].pop()
+
     def test_returned_plug_requires_no_intervening_click(self):
         before = dict(items={"cobblestone":1}, water=[lab.at(0,2,0,2)], scaffold=[],
                       beforeClicks=40, action="game.get_state")
