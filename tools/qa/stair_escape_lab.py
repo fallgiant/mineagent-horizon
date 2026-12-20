@@ -24,6 +24,7 @@ from field import X, Z, check
 import field_lab
 from field_lab import NAME, lab
 import mq
+import qa_incidents
 from reserve_lab import GOAL, playing_tick
 from rest_lab import audit, emit
 
@@ -259,6 +260,7 @@ def run(version, cancelled, *, scenario=None, final_session=None):
                 mq.call("agent.stop", reason="stair escape complete")
             finally:
                 lab.shutdown(proc, NAME)
+                qa_incidents.retain(game)
             check(proc.returncode == 0 and not cancelled(), "Unclean shutdown")
         finally:
             mq.RUN = previous

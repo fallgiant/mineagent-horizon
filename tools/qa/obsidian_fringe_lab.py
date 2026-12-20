@@ -59,7 +59,7 @@ def setup(proc, epoch, cancelled):
          kit=KIT, goal=GOAL)
 
 
-def sample(proc, epoch, cancelled, running):
+def survival_state(proc, epoch, cancelled, running):
     tick = playing_tick(proc, epoch, cancelled)
     state = mq.call("game.get_state", entities=False)
     safety = mq.call("agent.survival_status")
@@ -69,6 +69,11 @@ def sample(proc, epoch, cancelled, running):
           and status["active"] is running
           and (not running or status["creativeSeen"] is False and status["respawns"] == 0),
           "Lost solo survival campaign")
+    return tick, state, safety
+
+
+def sample(proc, epoch, cancelled, running):
+    tick, state, safety = survival_state(proc, epoch, cancelled, running)
     cells = mq.ctl("blocks", *LAVA, *TARGET)["blocks"]
     blocks = {tuple(b[:3]): b[3].removeprefix("minecraft:") for b in cells}
     check(len(blocks) == len(cells), "Duplicate gallery cell")
@@ -98,6 +103,10 @@ def verify(rows, epoch, page):
         prev = row
     check(last["count"] == 1 and last["ground"] and last["tick"] > first["tick"]
           and sum((a-b)**2 for a,b in zip(last["pos"], TARGET)) <= 5, "Missing close dry pickup")
+    return mining_receipt(first, last, epoch, page, TARGET)
+
+
+def mining_receipt(first, last, epoch, page, target):
     events = page["events"]
     check(page["epoch"] == epoch and page["truncated"] is False and page["cursor"] >= last["cursor"]
           and [e["id"] for e in events] == list(range(first["cursor"]+1, page["cursor"]+1))
@@ -108,11 +117,11 @@ def verify(rows, epoch, page):
     pins = [e for e in events if e["type"] == "mission_step_started"
             and e["data"].get("tool") == "baritone.mine"]
     mines = [e for e in events if e["type"] == "block_mined"]
-    check(len(pins) == len(mines) == 1 and pins[0]["data"]["observedAt"] == TARGET
+    check(len(pins) == len(mines) == 1 and pins[0]["data"]["observedAt"] == target
           and pins[0]["data"]["verify"] == [dict(kind="inventory", item="minecraft:obsidian", count=1)]
-          and mines[0]["data"]["pos"] == TARGET and pins[0]["id"] < mines[0]["id"] <= last["cursor"],
+          and mines[0]["data"]["pos"] == target and pins[0]["id"] < mines[0]["id"] <= last["cursor"],
           "Missing or substituted target, mine or inventory receipt")
-    return dict(target=TARGET, pin=pins[0]["id"], cut=mines[0]["id"],
+    return dict(target=target, pin=pins[0]["id"], cut=mines[0]["id"],
                 pickupTicks=last["tick"]-first["tick"], end=last["pos"])
 
 
