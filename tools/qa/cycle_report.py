@@ -148,6 +148,54 @@ def fallback_win(rows):
     return expected
 
 
+def verify_cycle_stop(rows, result):
+    """Replay the first disqualification separately from the native bed stop."""
+    from types import SimpleNamespace
+    from end_arena import CycleStop
+
+    # Recorder closure can truncate a trial but never selects its reason.
+    stop = CycleStop(SimpleNamespace(closed=False))
+    arrows = count(rows[0]["inventory"].get("arrow", 0))
+    spent = pending_loss = releases = 0
+    cleared = set()
+    pending_time = None
+    for row in rows:
+        event = row["event"]
+        if event not in ("cycle_ammo_loss", "cleared_cap", "sample"):
+            continue
+        when = number(row["seconds"])
+        require(pending_time is None or when == pending_time)
+        pending_time = when
+        if event == "cleared_cap":
+            crystal = count(row["crystal"])
+            require(crystal not in cleared)
+            cleared.add(crystal)
+        elif event == "cycle_ammo_loss":
+            require(not pending_loss)
+            pending_loss = count(row["lost"])
+            spent += pending_loss
+            require(pending_loss and count(row["arrowsSpent"]) == spent)
+        else:
+            stock = count(row["arrows"])
+            require(max(0, arrows - stock) == pending_loss)
+            arrows, pending_loss, pending_time = stock, 0, None
+            c = row["dragonCycle"]
+            require(count(c.get("arrowsSpent", 0)) == spent)
+            requests = count(c.get("hybrid", {}).get("releaseRequests", 0))
+            require(requests >= releases)
+            releases = requests
+            require(not count(c["failures"]) or c["terminal"] is True)
+            # The live observer retracts a cap if the crystal reappears.
+            cleared.difference_update(int(k) for k in row["crystals"])
+            stop.update(when, cleared, c)
+    native = result["campaign"]["dragonCycle"]
+    require(pending_time is None and count(native.get("arrowsSpent", 0)) == spent
+            and count(native.get("hybrid", {}).get("releaseRequests", 0)) == releases
+            and sorted(cleared) == sorted(count(k) for k in result["clearedCaps"])
+            and stop.reason == result["cycleFailure"] and not result["ok"]
+            and stop.terminal_at is not None and number(result["terminalAt"]) == stop.terminal_at)
+
+
 def comparison(rows):
     """One supplied trial. Never manufacture a hit or win across samples."""
     from dimension_lab import OVERWORLD, verify_speed
@@ -223,7 +271,14 @@ def comparison(rows):
     server = damage(restored.get("serverDamage"))
     require(server["verified"])
     reason = native["status"]
-    require(isinstance(reason, str) and reason and result.get("cycleFailure", reason) == reason
+    failure = result.get("cycleFailure", reason)
+    # Older same-status failures did not persist a stop timestamp.
+    # Never use that compatibility path for an independent disqualification.
+    disqualified = failure in ("bow_fallback", "crystal_clearance")
+    require(disqualified or failure == reason)
+    if "terminalAt" in result or disqualified:
+        verify_cycle_stop(rows, result)
+    require(isinstance(reason, str) and reason
             and reason == samples[-1]["dragonCycle"]["status"]
             and type(native["terminal"]) is bool and type(result.get("stoppedEarly", False)) is bool
             and (native["terminal"] is True) == (first_terminal is not None))
@@ -243,9 +298,10 @@ def comparison(rows):
                        if first_terminal is None or b["start"] <= first_terminal), None)
     causes = {"budget", "blocked_corner_shift", "blocked", "window_closed", "exposure",
               "corner_alignment", "no_verified_hit", "lost_bed_receipt", "landing_timeout",
-              "no_covered_route", "unsafe", "approach_timeout", "changed_bed"}
+              "no_covered_route", "unsafe", "post_hit_unsafe", "approach_timeout", "changed_bed"}
     return dict(diagnosticOnly=True, supplied=True, creditsEligible=False,
                 outcome=outcome, stoppedEarly=result.get("stoppedEarly") is True,
+                disqualification=failure if disqualified else None,
                 style="mixed" if header.get("mixedFight") is True else
                       "elevated" if header.get("elevatedRequested") is True else "ground",
                 timing=dict(**clock, wallSeconds=wall, requestedTPS=header.get("speed", {}).get("rate"),

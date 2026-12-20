@@ -146,7 +146,51 @@ def supplied(mixed=False):
                  instance="mineagent-lab-3", suite="cycle") for r in rows]
 
 
+def early_fallback(*, crystal_first=False):
+    rows = supplied()
+    rows[-3].update(cycleFailure="crystal_clearance" if crystal_first else "bow_fallback", terminalAt=4.05)
+    rows[-3]["campaign"]["dragonCycle"].update(status="post_hit_unsafe", failures=1)
+    if crystal_first:
+        # The crystal and the first arrow loss coincide. Arena ordering
+        # gives the observed cap priority within the same sample.
+        rows[5]["seconds"] = 2.05
+        rows[4]["crystals"] = {}
+        rows.insert(3, rows.pop(5))
+    for r in rows:
+        if r["event"] == "sample":
+            terminal = r["seconds"] >= 4.05
+            r["dragonCycle"].update(arrowsSpent=192-r["arrows"], terminal=terminal,
+                                    failures=int(terminal), status="post_hit_unsafe" if terminal else "placed")
+    return rows
+
+
 class Comparison(unittest.TestCase):
+    def test_disqualification_and_native_terminal_are_independent(self):
+        for crystal, reason in [(False, "bow_fallback"), (True, "crystal_clearance")]:
+            result = comparison(early_fallback(crystal_first=crystal))
+            self.assertIsNone(result["outcome"])
+            self.assertFalse(result["creditsEligible"])
+            self.assertEqual(result["disqualification"], reason)
+            self.assertEqual(result["firstWindow"]["cause"], "post_hit_unsafe")
+            self.assertEqual(result["firstWindow"]["nativeDamage"], 40)
+            self.assertEqual(result["firstWindow"]["confirmed"], 1)
+
+    def test_disqualification_requires_a_replayable_first_reason_and_complete_receipts(self):
+        for case in ("native", "order", "loss", "cap", "time", "stock", "spent", "missing", "win"):
+            rows = early_fallback()
+            result = rows[-3]
+            if case == "native": result["cycleFailure"] = "post_hit_unsafe"
+            if case == "order": result["cycleFailure"] = "crystal_clearance"
+            if case == "loss": del rows[3]
+            if case == "cap": del rows[5]
+            if case == "time": result["terminalAt"] = 3.05
+            if case == "stock": rows[4]["arrows"] += 1
+            if case == "spent": rows[4]["dragonCycle"]["arrowsSpent"] = True
+            if case == "missing": del result["terminalAt"]
+            if case == "win": result["ok"] = True
+            with self.subTest(case=case), self.assertRaises((KeyError, ValueError, RuntimeError)):
+                comparison(rows)
+
     def test_native_hits_are_not_summed_across_polling_or_confused_with_fallback(self):
         r = comparison(supplied())
         self.assertIsNone(r["outcome"])
