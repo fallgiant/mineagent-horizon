@@ -69,6 +69,47 @@ class Tests(TestCase):
             with self.subTest(i=i,change=change), self.assertRaises(RuntimeError):
                 g.audit(changed)
 
+    def test_speed_receipt_does_not_relax_time_or_activation(self):
+        for rate in (40, 60, 100, 200, 400, 1000):
+            rows = evidence()
+            speed = dict(rate=rate, multiplier=rate/20)
+            rows[2]["speed"] = rows[-1]["speed"] = speed
+            self.assertEqual(g.audit(rows)["speed"], speed)
+            for i, change in ((0, dict(seconds=33)), (4, dict(ring=g.ring(ring(12)[:-1]))),
+                              (5, dict(transitions=0)), (-1, dict(speed=dict(rate=80, multiplier=4)))):
+                bad = deepcopy(rows)
+                bad[i].update(change)
+                self.assertRaises(RuntimeError, g.audit, bad)
+            rows[2].pop("speed")
+            self.assertRaises(RuntimeError, g.audit, rows)
+        for bad in (None, {}, dict(rate=80, multiplier=4), dict(rate=100, multiplier=4), dict(rate=True, multiplier=1),
+                    dict(rate=200, multiplier=10, extra=True)):
+            rows = evidence()
+            rows[2]["speed"] = rows[-1]["speed"] = bad
+            self.assertRaises(RuntimeError, g.audit, rows)
+
+    def test_last_eye_must_have_an_inventory_receipt_before_crossing(self):
+        t = g.Gallery(Mock(), None, 1)
+        proof = g.Proof()
+        rows = evidence()
+        t.speed = None
+        self.assertEqual(t.sample_delay(proof), .15)
+        t.speed = dict(rate=200, multiplier=10)
+        self.assertAlmostEqual(t.sample_delay(proof), .015)
+        proof.observe(rows[3])
+        self.assertEqual(t.sample_delay(proof), 0)
+        before = dict(inventory=[dict(item="minecraft:ender_eye", count=3)])
+        t.count = Mock(return_value=3)
+        frame = rows[4]["ring"]
+        self.assertEqual(t.eye_receipt(before, g.ring(ring(11)), proof), 3)
+        t.count.assert_not_called()
+        proof.observe(dict(rows[4], eyes=t.eye_receipt(before, frame, proof)))
+        self.assertFalse(proof.active)
+        self.assertRaises(RuntimeError, proof.finish, rows[5])
+        t.count.return_value = 2
+        proof.observe(dict(rows[4], elapsed=32, eyes=t.eye_receipt(before, frame, proof)))
+        self.assertEqual(proof.finish(rows[5])["eyesUsed"], 10)
+
     def test_missing_cells_cannot_activate(self):
         self.assertIsNone(g.ring(ring(2)[:-1]))
         self.assertEqual(g.ring(ring(12)[:-1])["active"],8)

@@ -5,6 +5,8 @@ python3 -B tools/qa/gallery_lab.py --audit gallery.jsonl
 
 --portal-room isolates the final activation and crossing, excluding discovery.
 Use the same flag for its audit. No checkpoint data goes into the campaign.
+MINEAGENT_QA_TPS selects an optional supplied-trial tick rate. The deadline
+and reported seconds stay in wall time. A skipped activation still fails.
 """
 import argparse
 import math
@@ -158,6 +160,16 @@ class Proof:
         return dict(eyesUsed=12-self.initial, remaining=self.eyes, seconds=row["elapsed"])
 
 
+def speed_fields(speed):
+    if speed is None:
+        return {}
+    check(isinstance(speed, dict) and set(speed) == {"rate", "multiplier"}
+          and type(speed["rate"]) is int and speed["rate"] in (40, 60, 100, 200, 400, 1000)
+          and type(speed["multiplier"]) in (int, float)
+          and speed["multiplier"] == speed["rate"] / 20, "Invalid tick rate receipt")
+    return {"speed": speed}
+
+
 class Gallery(ocean.ArmoredOcean):
     base_kit = BASE
     kit = dict(BASE, **{item:1 for _,item in ocean.ArmoredOcean.gear.values()})
@@ -183,10 +195,14 @@ class Gallery(ocean.ArmoredOcean):
             check(self.control("command",cmd)["chat"][-1:] == ["Test passed"], "Outside generated piece")
         self.control("command","gamemode survival @s")
         self.control("wait",10)
+        # Only fixture setup may change the tick rate. Recheck the checkpoint
+        # and establish both input cursors after the speed command settles.
+        from qa_speed import accelerate
+        self.speed = accelerate(self.native)
         pos = eye.verified_player(self.guard())
         check(math.dist(pos,point)<.25, "Moved before handoff")
         check(self.native("agent.campaign_status")["active"] is False, "Existing campaign")
-        eye.emit("handoff", player=pos, piece=True, eyes=self.count())
+        eye.emit("handoff", player=pos, piece=True, eyes=self.count(), **speed_fields(self.speed))
         self.crossings = 0
         self.last_guard = 0.
 
@@ -212,8 +228,26 @@ class Gallery(ocean.ArmoredOcean):
             check(cursor==page["last"],"Incomplete trace")
             cursors[stream] = cursor
 
+    def sample_delay(self, proof):
+        if self.speed is None:
+            return .15
+        # Once the room is visible, avoid sleeping through the last eye
+        # placement and the short walk into the newly active portal.
+        return 0 if proof.center is not None else .15 / self.speed["multiplier"]
+
+    def eye_receipt(self, s, frame, proof):
+        eyes = sum(i["count"] for i in s["inventory"]
+                   if i["item"].removeprefix("minecraft:")=="ender_eye")
+        if (self.speed and frame and frame["active"] == 9 and frame["filled"] == 12
+                and proof.center is not None and eyes > proof.initial):
+            # The inventory snapshot can precede the enabling click while the
+            # block sample follows it. Only a real second inventory read counts.
+            eyes = self.count()
+        return eyes
+
     def measure(self, seconds, reach=False):
         proof = Proof()
+        transition_delay = .1 / (self.speed["multiplier"] if self.speed else 1)
         exhaustion = Exhaustion()
         cursors = {k:self.control(k)["last"] for k in ("events","input-log")}
         start = time.monotonic()
@@ -228,10 +262,10 @@ class Gallery(ocean.ArmoredOcean):
                 if state["dimension"]==END:
                     if self.crossings and state["screen"]=="playing":
                         break
-                    time.sleep(.1)
+                    time.sleep(transition_delay)
                     continue
                 if self.crossings:
-                    time.sleep(.1)
+                    time.sleep(transition_delay)
                     continue
                 if time.monotonic() - self.last_guard >= 2:
                     if self.control("status")["server"]["dimension"] != GROUND:
@@ -247,6 +281,8 @@ class Gallery(ocean.ArmoredOcean):
                 x,y,z=map(math.floor,s["position"])
                 # Read-only snapshot for the referee. Only an entire ring counts.
                 cells=self.control("blocks",x-9,y-5,z-9,x+9,y+5,z+9)["blocks"]
+                frame = ring(cells)
+                eyes = self.eye_receipt(s, frame, proof)
                 if self.control("state")["dimension"]!=GROUND:
                     continue
                 last = status.get("lastResult") or {}
@@ -256,16 +292,17 @@ class Gallery(ocean.ArmoredOcean):
                          goal=(last.get("reply") or {}).get("goal"), plan=(last.get("next") or {}).get("kind"),
                          doorway=[b for b in cells if b[3].split("[")[0].endswith("_door")
                                   and b[1] in (y,y+1) and max(abs(b[0]-x),abs(b[2]-z))<=2],
-                         eyes=sum(i["count"] for i in s["inventory"]
-                                  if i["item"].removeprefix("minecraft:")=="ender_eye"),
+                         eyes=eyes,
                          phase=status.get("phase"), action=last.get("action"),
-                         room=(status.get("stronghold") or {}).get("ocean"),ring=ring(cells),
+                         room=(status.get("stronghold") or {}).get("ocean"),ring=frame,
                          combat=s.get("combat"),blocking=s.get("blocking"),
                          threats=[[e["type"],e["distance"]] for e in s["entities"] if e["hostile"]])
                 eye.emit("step",**row)
                 proof.observe(row)
                 check(not exhaustion.stalled(row), "Native room search exhausted without a portal")
-                time.sleep(.15)
+                delay = self.sample_delay(proof)
+                if delay:
+                    time.sleep(delay)
             else:
                 raise RuntimeError("Gallery transit timeout")
         finally:
@@ -285,7 +322,7 @@ class Gallery(ocean.ArmoredOcean):
         eye.verify_save(self.game,self.seed)
         check(end["elapsed"]<=seconds,"Trial timed out")
         eye.emit("arrival",**end)
-        self.result=proof.finish(end)
+        self.result=dict(proof.finish(end), **speed_fields(self.speed))
         return 0
 
 
@@ -319,7 +356,8 @@ def audit(rows, portal_room=False):
     check(end["event"]=="arrival" and end["elapsed"]<=trial["seconds"]
           and all(type(end["trace"][k]) is int and end["trace"][k]>=0 for k in ("input-log","events"))
           and shutdown==dict(event="shutdown",exitCode=0),"Missing arrival or shutdown")
-    score=proof.finish(end)
+    check("speed" not in start or start["speed"] is not None, "Missing tick rate receipt")
+    score=dict(proof.finish(end), **speed_fields(start.get("speed")))
     check(passed==dict(event="passed",supplied=True,creditsEligible=False,**score),"Mismatched verdict")
     return score
 
