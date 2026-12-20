@@ -339,6 +339,7 @@ pub(super) struct Campaign {
     shelf_attempts: Vec<BlockPos>,
     ore_mouth: Option<BlockPos>,
     wet_probe: Option<(BlockPos, u64)>,
+    food_legs: VecDeque<(BlockPos, u64)>,
     surface_surveys: VecDeque<(BlockPos, u64)>,
     timber_history: forage_exit::Timber,
     last_survey: Option<BlockPos>,
@@ -628,6 +629,7 @@ impl Campaign {
         self.departure = Default::default();
         self.return_for_handles = false;
         self.surface_surveys.clear();
+        self.food_legs.clear();
         self.timber_history = Default::default();
         self.search_origin = None;
         self.survey_pending = None;
@@ -1038,6 +1040,7 @@ impl Brain {
             shelf_attempts: Vec::new(),
             ore_mouth: None,
             wet_probe: None,
+            food_legs: VecDeque::new(),
             surface_surveys: VecDeque::new(),
             timber_history: Default::default(),
             last_survey: None,
@@ -3409,6 +3412,23 @@ impl Brain {
             && matches!(s.dimension.as_str(),"minecraft:overworld"|"overworld")
         {
             c.remember_surface(origin,s.tick);
+            // Surface coverage counts distinct origins. A two-stop island
+            // can consume an entire food reserve without ever recording five.
+            c.food_legs.retain(|&(_, t)| t <= s.tick && s.tick - t < 600);
+            if c.food_legs.back().is_none_or(|&(p, _)| p.dist_sqr(origin) >= 4) {
+                if c.food_legs.len() == 4 { c.food_legs.pop_front(); }
+                c.food_legs.push_back((origin, s.tick));
+            }
+            if c.food_legs.len() == 4
+                && c.food_legs[0].0.dist_sqr(c.food_legs[2].0) <= 2
+                && c.food_legs[1].0.dist_sqr(c.food_legs[3].0) <= 2
+                && c.food_legs[2].0.dist_sqr(origin) <= 100
+                && c.food_legs[3].0 == origin
+                && c.survey_crossing(s, w, stage, false)
+            {
+                c.food_legs.clear();
+                return;
+            }
             if c.surface_surveys.len()>=5 && c.ocean_target(s).is_none() {
                 if let Some(to)=c.channel.start(s,w,&c.surface_surveys) {
                     c.phase="crossing_channel";
@@ -10104,6 +10124,32 @@ mod tests {
                 w.set(f.down(),bad);
                 assert_eq!(crate::forage::survey_feet(&s,&w),s.feet());
             }
+        }
+    }
+
+    #[test]
+    fn forage_alternating_on_a_small_island_checks_a_supplied_crossing() {
+        for water in [false, true] {
+            let (mut b, mut s, mut w) = fixture();
+            s.integrated = true;
+            s.inventory[0] = Some(Item::new("iron_pickaxe", 1));
+            let f = s.feet();
+            for x in [-1, 1, 2, 3, 4, 5, 6] {
+                w.set(f.offset(x, -1, 0), "water");
+            }
+            for x in 7..=9 { w.set(f.offset(x, -1, 0), "grass_block"); }
+            let stage = goal("credits").with("freshWorld", true).with("allowWater", water);
+            start(&mut b, &s, &w, stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            let hint = Json::obj().with("kind", "forage");
+            for (i, z) in [4, 0, 4, 0].into_iter().enumerate() {
+                s.tick += 35;
+                s.pos = f.offset(0, 0, z).bottom_center();
+                c.last = Json::obj();
+                b.scout(&mut c, &s, &w, &stage, &hint);
+                assert_eq!(c.phase == "island_departure", water && i == 3);
+            }
+            assert_eq!(c.lake_legs, 0);
         }
     }
 
