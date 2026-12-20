@@ -3326,6 +3326,14 @@ impl Endgame {
             self.survey_origin=Some(feet);
             return Some(step);
         }
+        if kind == "blaze" && self.visited.len() >= 3
+            && let Some((p, step)) = self.nether_coverage.shelf_turn(s, w)
+        {
+            self.visit(p);
+            self.last_survey = Some(p);
+            self.survey_origin = Some(feet);
+            return Some(step);
+        }
         // A failed survey cannot keep the previous heading pinned. Allow
         // the next pass to rotate even while we stand on its endpoint.
         self.last_survey = None;

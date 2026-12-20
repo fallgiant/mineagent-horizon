@@ -136,6 +136,110 @@ impl Coverage {
         None
     }
 
+    // On a finite shelf all 4/8/14-block rays can fall inside prior visit
+    // exclusions, with no 24-block frontier and no walls for alley_exit.
+    // Return to an interior junction rather than clearing visit history or
+    // relaxing hazard checks. Only called when *no* survey move survived.
+    pub(in crate::endgame) fn shelf_turn(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+    ) -> Option<(BlockPos, Step)> {
+        if !s.integrated
+            || !s.in_world
+            || s.creative
+            || s.dead
+            || !s.on_ground
+            || s.health < 14.
+            || s.food < 12
+            || s.on_fire
+            || s.in_lava
+            || s.in_water
+            || s.hurt_time > 0
+            || s.damage_taken > 0.
+            || s.screen_open
+            || s.using_item
+            || s.vehicle.is_some()
+            || !s.pos.is_finite()
+            || s.dimension.trim_start_matches("minecraft:") != "the_nether"
+            || s.players
+                .iter()
+                .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+            || s.entities.iter().any(|e| e.is_player)
+        {
+            self.shelf_wait = None;
+            return None;
+        }
+        let f = travel_origin(s, w);
+        let Some((_, retry, phase)) = self.shelf_wait.filter(|(at, _, _)| *at == f) else {
+            self.shelf_wait = Some((f, s.tick.saturating_add(24), 0));
+            return None;
+        };
+        if s.tick < retry {
+            return None;
+        }
+        self.shelf_wait = Some((f, s.tick.saturating_add(80), (phase + 1) % 4));
+        self.shelf_turns
+            .retain(|&(_, t)| s.tick.checked_sub(t).is_some_and(|age| age < 1200));
+        let probe = Probe(w, Cell::new(0));
+        let w = &probe;
+        let pad =
+            |p: BlockPos| dry(w, p) && w.block(p.down()).is_some_and(|b| b.full() && !b.falls);
+        let mut options = Vec::new();
+        // Shift both axes across rejections so a narrow pad between
+        // probes gets a turn without quadrupling the per-frame work.
+        for x in (-12 + i32::from(phase % 2)..=12).step_by(2) {
+            for z in (-12 + i32::from(phase / 2)..=12).step_by(2) {
+                if !(25..=144).contains(&(x * x + z * z)) {
+                    continue;
+                }
+                for y in [0, 1, -1, 2, -2] {
+                    let p = f.offset(x, y, z);
+                    if self.shelf_turns.iter().any(|&(q, _)| q.dist_sqr(p) < 25)
+                        || !pad(p)
+                        || exposed(s, p)
+                        || piglin_exposure(s, p)
+                    {
+                        continue;
+                    }
+                    // Enough floor to stop after a turn. Prefer additional
+                    // ways out over a longer trip to another precipice.
+                    if !(-1..=1).all(|dx| (-1..=1).all(|dz| pad(p.offset(dx, 0, dz)))) {
+                        continue;
+                    }
+                    let exits = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                        .into_iter()
+                        .filter(|&(dx, dz)| pad(p.offset(2 * dx, 0, 2 * dz)))
+                        .count();
+                    if exits >= 3 {
+                        let score = 160 * exits as i64 + f.dist_sqr(p) - 10 * i64::from(y.abs());
+                        options.push((score, p));
+                    }
+                    break;
+                }
+            }
+        }
+        options.sort_unstable();
+        let mut attempted = Vec::new();
+        for (_, p) in options.into_iter().rev() {
+            if attempted.iter().any(|&q| p.dist_sqr(q) < 9) {
+                continue;
+            }
+            attempted.push(p);
+            if let Some((stop, step)) = route(s, w, p).filter(|(stop, _)| *stop == p) {
+                while self.shelf_turns.len() > 10 {
+                    self.shelf_turns.pop_front();
+                }
+                self.shelf_turns.extend([(f, s.tick), (stop, s.tick)]);
+                return Some((stop, step));
+            }
+            if attempted.len() >= 4 {
+                break;
+            }
+        }
+        None
+    }
+
     pub(in crate::endgame) fn escape(
         &mut self,
         s: &Snapshot,
@@ -377,6 +481,129 @@ mod tests {
                 _ => s.entities.clear(),
             }
             assert!(coverage.revisit_deck(&s, &w, f).is_none(), "{issue}");
+        }
+    }
+
+    fn shelf(dx: i32, dz: i32) -> (Snapshot, GridWorld, Endgame) {
+        let f = BlockPos::new(31, 64, -17);
+        let at = |x, z| f.offset(x * dx - z * dz, 0, x * dz + z * dx);
+        let mut w = GridWorld::flat();
+        w.ground = 30;
+        let mut e = Endgame::default();
+        for x in 0..=8 {
+            for z in 0..=8 {
+                let p = at(x, z);
+                w.set(p.down(), "netherrack");
+                if x % 4 == 0 && z % 4 == 0 {
+                    e.visit(p);
+                    e.nether_coverage.samples.push_back(p);
+                }
+            }
+        }
+        // Fires block some of the return approaches but leave a dry
+        // diagonal back into the shelf. The two other sides drop away.
+        w.set(at(0, 3), "fire");
+        w.set(at(1, 6), "fire");
+        let mut s = Sim::new(w.clone(), f.bottom_center()).snapshot();
+        s.dimension = "minecraft:the_nether".into();
+        s.integrated = true;
+        (s, w, e)
+    }
+
+    #[test]
+    fn spent_open_shelf_reaches_an_interior_junction_without_editing() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (mut s, w, mut e) = shelf(dx, dz);
+            let f = s.feet();
+            for phase in 0..12 {
+                e.nether_bearing = phase;
+                assert!(e.surface_leg(&s, &w, None).is_none());
+            }
+            assert!(alley_exit(&s, &w).is_none());
+            assert_eq!(e.acquire(&s, &w, "blaze").unwrap().0, "game.get_state");
+            s.tick += 24;
+            let (tool, args) = e.acquire(&s, &w, "blaze").unwrap();
+            assert_eq!(tool, "baritone.goto");
+            let stop = e.last_survey.unwrap();
+            assert_eq!(args.i("x"), Some(stop.x.into()));
+            assert_eq!(args.i("z"), Some(stop.z.into()));
+            assert!(stop.dist_sqr(f) >= 25);
+            for key in [
+                "allowBreak",
+                "allowPlace",
+                "allowWater",
+                "allowParkour",
+                "allowSprint",
+            ] {
+                assert_eq!(args.b(key), Some(false));
+            }
+            assert!((-1..=1).all(|x| (-1..=1).all(|z| dry(&w, stop.offset(x, 0, z)))));
+            assert_eq!(e.survey_origin, Some(f));
+            s.pos = stop.bottom_center();
+            s.tick += 80;
+            assert!(e.nether_coverage.shelf_turn(&s, &w).is_none());
+            s.tick += 24;
+            if let Some((next, _)) = e.nether_coverage.shelf_turn(&s, &w) {
+                assert!(next.dist_sqr(f) >= 25 && next.dist_sqr(stop) >= 25);
+            }
+        }
+    }
+
+    #[test]
+    fn shelf_probe_shifts_after_a_miss_and_waits_before_rescanning() {
+        let (mut s, _, mut e) = shelf(1, 0);
+        let f = s.feet();
+        let mut w = GridWorld::flat();
+        w.ground = 30;
+        for x in 0..=9 {
+            let width = match x {
+                7 => 2,
+                6 | 8 => 1,
+                _ => 0,
+            };
+            for z in -width..=width {
+                w.set(f.offset(x, -1, z), "netherrack");
+            }
+        }
+        let c = &mut e.nether_coverage;
+        for t in [0, 24, 103] {
+            s.tick = t;
+            assert!(c.shelf_turn(&s, &w).is_none());
+        }
+        s.tick = 104;
+        assert_eq!(c.shelf_turn(&s, &w).unwrap().0, f.offset(7, 0, 0));
+    }
+
+    #[test]
+    fn shelf_rechecks_hazards_and_does_not_route_across_an_open_cut() {
+        for issue in ["gap", "lava", "hurt", "player", "patrol", "changed_world"] {
+            let (mut s, mut w, mut e) = shelf(1, 0);
+            let c = &mut e.nether_coverage;
+            assert!(c.shelf_turn(&s, &w).is_none());
+            s.tick += 24;
+            match issue {
+                "gap" | "lava" => {
+                    for k in 0..=8 {
+                        for (x, z) in [(2, k), (k, 2)] {
+                            w.set(
+                                s.feet().offset(x, -1, z),
+                                if issue == "gap" { "air" } else { "lava" },
+                            );
+                        }
+                    }
+                }
+                "hurt" => s.hurt_time = 2,
+                "player" => s.players.push(("guest".into(), "guest".into())),
+                "patrol" => s.entities.push(EntityInfo {
+                    pos: s.pos.add(Vec3::new(3., 0., 2.)),
+                    alive: true,
+                    hostile: true,
+                    kind: "minecraft:piglin_brute".into(),
+                    ..Default::default()
+                }),
+                _ => s.dimension = "minecraft:overworld".into(),
+            }
+            assert!(c.shelf_turn(&s, &w).is_none(), "{issue}");
         }
     }
 

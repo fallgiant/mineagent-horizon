@@ -16,10 +16,15 @@ pub(super) struct Coverage {
     pending: Option<(BlockPos, BlockPos, u64)>,
     probe_tick: Option<u64>,
     deck_retry: u64,
+    shelf_wait: Option<(BlockPos, u64, u8)>,
+    shelf_turns: std::collections::VecDeque<(BlockPos, u64)>,
 }
 
 impl Coverage {
     pub(super) fn record(&mut self, s: &Snapshot, w: &dyn BlockView) {
+        if self.shelf_wait.is_some_and(|(at, _, _)| at != s.feet()) {
+            self.shelf_wait = None;
+        }
         if !s.in_world
             || s.dead
             || !s.on_ground
