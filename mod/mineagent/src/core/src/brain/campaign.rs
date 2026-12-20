@@ -1680,8 +1680,10 @@ impl Brain {
             let long_return = c.last.s("strategy") == Some("leave_stone_stair")
                 && c.last.b("surfaceWalk") == Some(true)
                 && self.nav.moves.len() > 24;
-            let timeout = if c.last.b("duneStair") == Some(true) || c.last.b("duneReturn") == Some(true) {
-                // One fixed budget for the planned top-down cuts; normal
+            let timeout = if c.last.b("duneStair") == Some(true) || c.last.b("duneReturn") == Some(true)
+                || c.last.s("strategy")==Some("leave_aquifer_lip") && self.nav.moves.len()>3
+            {
+                // One fixed budget for the planned stair or gallery cuts; normal
                 // stuck/replan detection still applies throughout.
                 12000 + self.nav.moves.iter().map(|m| m.breaks.len() as u64).sum::<u64>() * 1250
             } else if c.last.s("strategy")==Some("leave_ridge_shelf") {
@@ -4788,7 +4790,7 @@ impl Brain {
                 && matches!(strategy, "stone_stair" | "shaft_down" | "prospect_level" | "shelf_descent")
                 // Preserve the last iron pick on the return for handles.
                 // Replacing it would require another iron and fuel trip.
-                || matches!(strategy, "shaft_up" | "cut_return_step")
+                || matches!(strategy, "shaft_up" | "cut_return_step" | "leave_aquifer_lip")
                     && ids.iter().any(|id|id.ends_with("_log") || id.ends_with("_stem"))
                     && s.count("iron_ingot")<3 && s.count("iron_pickaxe")==1
                     && s.count("stone_pickaxe")>0 && s.count("diamond_pickaxe")==0)
