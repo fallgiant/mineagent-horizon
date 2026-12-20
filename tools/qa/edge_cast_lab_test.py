@@ -94,6 +94,48 @@ def grade_evidence(turn):
 
 
 class EdgeCast(unittest.TestCase):
+    def test_hand_cut_keeps_the_standard_and_fan_evidence_requirements(self):
+        for turn in range(4):
+            for args in (evidence(turn), fan_evidence(turn)):
+                rows = args[1]
+                for row in rows:
+                    row["items"] = {k: v for k, v in row["items"].items() if k != "iron_shovel"}
+                self.assertEqual(rows[0]["items"], lab.equipment(True))
+                with self.assertRaisesRegex(RuntimeError, "Missing confirmed hand"):
+                    lab.verify(*args, no_shovel=True)
+                trace = dict(index=4, openingReadyTick=34, openingCutTick=35,
+                             openingResult="cooled", openingResultTick=55, openingSwings=15)
+                rows[1]["compactEdgeTrace"] = trace
+                proof = lab.verify(*args, no_shovel=True)
+                self.assertTrue(proof["noShovel"])
+                self.assertEqual(proof["handSwings"], 15)
+                rows[-1]["items"]["stone_shovel"] = 1
+                with self.assertRaisesRegex(RuntimeError, "shovel entered"):
+                    lab.verify(*args, no_shovel=True)
+                del rows[-1]["items"]["stone_shovel"]
+                for change in (dict(openingReturnTick=40), dict(openingResult="cutTimeout"),
+                               dict(openingSwings=0), dict(openingCutTick=20),
+                               dict(openingResultTick=405), dict(index=2)):
+                    rows[1]["compactEdgeTrace"] = dict(trace, **change)
+                    with self.assertRaises(RuntimeError):
+                        lab.verify(*args, no_shovel=True)
+                rows[1]["compactEdgeTrace"] = trace
+                with self.assertRaisesRegex(RuntimeError, "starting inventory"):
+                    lab.verify(*args)
+                self.assertEqual(lab.KIT["iron_shovel"], 1)
+
+    def test_failed_acceleration_precedes_handoff_and_input_cursors(self):
+        with patch.object(lab, "setup") as setup, patch.object(lab.mq, "ctl") as ctl, \
+             patch.object(lab.mq, "call") as call, \
+             patch.object(lab.qa_speed, "accelerate", side_effect=RuntimeError("not synced")) as speed:
+            with self.assertRaisesRegex(RuntimeError, "not synced"):
+                lab.trial(None, "epoch", 2, "fan", True)
+            setup.assert_called_once_with(None, "epoch", 2, "fan", True)
+            speed.assert_called_once_with(call)
+            ctl.assert_not_called()
+            call.assert_not_called()
+
+
     def test_unchanged_fan_plug_retains_crosshair_swing_and_separate_timestamps(self):
         turn=0
         cells=fixture(turn)
@@ -495,13 +537,19 @@ class EdgeCast(unittest.TestCase):
             if "agent.campaign_cancel" in actions:
                 seen.extend(changes)
 
-        with patch.object(lab, "setup"), patch.object(lab, "emit"), patch.object(lab.time, "sleep"), \
+        with patch.object(lab, "setup"), patch.object(lab, "emit"), patch.object(lab.time, "sleep") as sleep, \
+             patch.object(lab.qa_speed, "accelerate", return_value=dict(rate=100, multiplier=5)) as speed, \
              patch.object(lab.stair, "sample", side_effect=[dict(r) for r in rows]), \
              patch.object(lab.stair, "audit", side_effect=audit), \
              patch.object(lab.field, "counts", side_effect=[r["items"] for r in rows]), \
              patch.object(lab, "observe"), patch.object(lab, "read_scene", return_value={}), \
              patch.object(lab.mq, "call", side_effect=native), patch.object(lab.mq, "ctl", side_effect=control):
-            self.assertEqual(lab.trial(None, "test", turn)["entryTicks"], 500)
+            result = lab.trial(None, "test", turn)
+            self.assertEqual(result["entryTicks"], 500)
+            self.assertEqual(result["speed"], dict(rate=100, multiplier=5))
+            speed.assert_called_once_with(lab.mq.call)
+            self.assertEqual(sleep.call_count, 3)
+            self.assertTrue(all(c.args == (.012,) for c in sleep.call_args_list))
         self.assertEqual(actions, ["agent.campaign_start", "agent.campaign_status", "agent.campaign_status",
                                    "agent.wait", "agent.campaign_cancel"])
 

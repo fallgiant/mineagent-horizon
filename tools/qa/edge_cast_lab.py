@@ -5,6 +5,7 @@ python3 -B tools/qa/bounded.py --mib 2336 --seconds 420 -- python3 -B -u tools/q
 Use --case salvage or --case deep for a nine-donor pool or a buried second source.
 Use --case fan to block both side walks and require oblique donor pickups.
 Use --case grade to require two rear soil cuts before the first pour.
+Use --no-shovel for a hand-cut dirt opening. Set MINEAGENT_QA_TPS=100 for 5x.
 Use --turn all for four sequential fresh worlds (increase the outer deadline to 1680s).
 """
 import argparse
@@ -26,6 +27,8 @@ from field import check
 from field_lab import NAME, lab
 import ignition_stair_lab as stair
 import mq
+import qa_speed
+import qa_incidents
 from rest_lab import emit
 
 ORIGIN = field.X, field.Y + 32, field.Z
@@ -113,7 +116,12 @@ def check_plan(plan, case="standard", turn=0):
           ("Planner did not select edge cast", plan))
 
 
-def setup(proc, epoch, turn, case="standard"):
+def equipment(no_shovel):
+    return {k: v for k, v in KIT.items() if not (no_shovel and k.endswith("_shovel"))}
+
+
+def setup(proc, epoch, turn, case="standard", no_shovel=False):
+    kit = equipment(no_shovel)
     field_lab.session(proc, epoch)
     field.reset()
     fills = [((-16,-3,-16), (16,8,16), "glass hollow"),
@@ -133,12 +141,14 @@ def setup(proc, epoch, turn, case="standard"):
     start = at(turn, 1, 0, -2)
     field.cmd(f"tp @s {start[0]+.5} {start[1]} {start[2]+.5} {turn*90} 0")
     field.ticks(12)
-    field.supply(**KIT)
+    field.supply(**kit)
     stair.playing_tick(proc, epoch, lambda: False)
     field_lab.session(proc, epoch)
     check(field.player()["block_pos"] == list(start), "Wrong initial stance")
     for name in FORBIDDEN + ("lava_bucket", "bucket", "water_bucket", "flint_and_steel"):
-        field.server_items(name, KIT.get(name, 0))
+        field.server_items(name, kit.get(name, 0))
+    if no_shovel:
+        field.server_items("iron_shovel", 0)
     for point in sorted(pool(turn, case)):
         field.expect(point, "lava[level=0]")
     if case == "deep":
@@ -152,7 +162,7 @@ def setup(proc, epoch, turn, case="standard"):
     validate_start(turn, observe(turn), case)
     check(not mq.call("agent.campaign_status")["active"], "Unexpected active campaign")
     plan = mq.call("agent.progression", **dict(POLICY, goal="dragon", pinnedGather=True))["next"]
-    emit("fixture", epoch=epoch, turn=turn, start=start, kit=KIT, policy=POLICY, plan=plan,
+    emit("fixture", epoch=epoch, turn=turn, start=start, kit=kit, noShovel=no_shovel, policy=POLICY, plan=plan,
          case=case, sources=sorted(pool(turn, case)))
     check_plan(plan,case,turn)
     if case=="fan":
@@ -398,10 +408,29 @@ def verify_grade(turn,frames,wet):
     return dict(graded=expected,cutTicks=cleared,compactStartTick=handoff,protectedCells=PROTECTED_COUNT)
 
 
-def verify(turn, rows, changes, events, case="standard"):
+def hand_opening(rows, lit):
+    check(all(not any(k.endswith("_shovel") and v for k, v in r["items"].items())
+              for r in rows), "A shovel entered the hand-cut trial")
+    for row in rows[:-1]:
+        t = row.get("compactEdgeTrace") or {}
+        if t.get("openingResult") != "cooled":
+            continue
+        ready, cut, done, swings = (t.get(k) for k in (
+            "openingReadyTick", "openingCutTick", "openingResultTick", "openingSwings"))
+        check(all(type(v) is int for v in (ready, cut, done, swings))
+              and rows[0]["tick"] < cut < done < lit["tick"]
+              and 0 < swings <= done - cut and t.get("openingReturnTick") is None
+              and (t.get("openingRecut") is True or ready <= cut)
+              and t.get("index", 0) >= 3, "Unverified hand opening")
+        return dict(handCutTick=cut, handCooledTick=done, handSwings=swings,
+                    handRecut=t.get("openingRecut") is True)
+    raise RuntimeError("Missing confirmed hand opening")
+
+
+def verify(turn, rows, changes, events, case="standard", no_shovel=False):
     first, last = rows[0], rows[-1]
     check(first["dim"] == stair.OVER and first["pos"] == list(at(turn, 1, 0, -2))
-          and first["items"] == KIT and not first["cooled"] and not first["gate"]
+          and first["items"] == equipment(no_shovel) and not first["cooled"] and not first["gate"]
           and not first["water"] and not first["scaffold"]
           and set(map(tuple, first["lava"])) == pool(turn, case), "Unproven empty shoreline or starting inventory")
     check(last["dim"] == stair.NETHER and len(last["pos"]) == 3
@@ -452,7 +481,9 @@ def verify(turn, rows, changes, events, case="standard"):
         receipts = verify_grade(turn,frames,wet)
     elif case!="standard":
         receipts = irregular_receipts(turn,case,frames,lit)
-    return dict(turn=turn, case=case, **receipts,
+    if no_shovel:
+        receipts.update(hand_opening(rows, lit))
+    return dict(turn=turn, case=case, noShovel=no_shovel, **receipts,
                 ignitionSeconds=lit["seconds"], entrySeconds=last["seconds"],
                 ignitionTicks=lit["tick"]-first["tick"], entryTicks=last["tick"]-first["tick"],
                 firstWaterSeconds=wet["seconds"], firstLavaSeconds=lava["seconds"],
@@ -499,9 +530,9 @@ def fan_observe(turn,row):
     return cells,start["dimension"]
 
 
-def shore_read(turn,case,row,previous,cursors,changes,paired=None):
+def shore_read(turn,case,row,previous,cursors,changes,paired=None, no_shovel=False):
     cells,dimension = paired if paired is not None else (observe(turn),stair.OVER)
-    if case in ("grade","fan"):
+    if no_shovel or case in ("grade","fan"):
         # The initial player sample can precede the dimension change while
         # the terrain read already refers to the Nether. Never interpret
         # that read as a missing Overworld obstruction or evidence of entry.
@@ -536,8 +567,12 @@ def shore_read(turn,case,row,previous,cursors,changes,paired=None):
     return read_scene(turn,cells,case)
 
 
-def trial(proc, epoch, turn, case="standard"):
-    setup(proc, epoch, turn, case)
+def trial(proc, epoch, turn, case="standard", no_shovel=False):
+    setup(proc, epoch, turn, case, no_shovel)
+    speed = qa_speed.accelerate(mq.call)
+    scale = speed["multiplier"] if speed else 1
+    if speed:
+        emit("speed", turn=turn, case=case, speed=speed)
     cursors = {k: mq.ctl(k)["last"] for k in ("input-log", "events")}
     first = stair.sample(proc, epoch, False)
     check(first is not None, "No pre-campaign sample")
@@ -548,11 +583,13 @@ def trial(proc, epoch, turn, case="standard"):
     check(mq.call("agent.campaign_start", **POLICY)["active"] is True, "Campaign refused")
     try:
         while time.monotonic()-began < POLICY["seconds"]-5:
-            time.sleep(.06)
+            time.sleep(.06 / scale)
             row = stair.sample(proc, epoch, True)
             stair.audit(cursors, changes)
             if row is None:
                 continue
+            check(row["tick"] - first["tick"] <= (POLICY["seconds"]-5)*20,
+                  "Exceeded in-game entry budget")
             row["seconds"] = round(time.monotonic()-began, 3)
             if case!="fan" or row["dim"]!=stair.OVER:
                 row["items"] = field.counts()
@@ -561,7 +598,7 @@ def trial(proc, epoch, turn, case="standard"):
                 row["compactEdgeTrace"] = status.get("compactEdgeTrace")
                 result = status.get("lastResult") or {}
                 paired = fan_observe(turn,row) if case=="fan" else None
-                scene = shore_read(turn,case,row,rows[-1],cursors,changes,paired)
+                scene = shore_read(turn,case,row,rows[-1],cursors,changes,paired,no_shovel)
                 if scene is None:
                     continue
                 row.update(scene, phase=status["phase"], plan=result.get("next") or {})
@@ -589,7 +626,7 @@ def trial(proc, epoch, turn, case="standard"):
             raise RuntimeError("Timed out before Nether entry")
         check(mq.call("agent.campaign_cancel")["active"] is False, "Campaign still running")
         stair.audit(cursors, changes)
-        return verify(turn, rows, changes, events, case)
+        return dict(verify(turn, rows, changes, events, case, no_shovel), speed=speed)
     except Exception:
         emit("failure_context", turn=turn, elapsed=round(time.monotonic()-began, 3),
              last=rows[-1], changes=changes, samples=len(rows),
@@ -603,7 +640,7 @@ def trial(proc, epoch, turn, case="standard"):
         raise
 
 
-def run(version, turn, case="standard"):
+def run(version, turn, case="standard", no_shovel=False):
     check(field.INSTANCE==mq.INSTANCE==NAME, "Wrong compact edge session")
     lab.private_display()
     folder = lab.build(version)
@@ -623,9 +660,13 @@ def run(version, turn, case="standard"):
             try:
                 lab.wait_course(proc, lambda:False)
                 epoch = field_lab.session(proc)
-                proof = trial(proc, epoch, turn, case)
+                proof = trial(proc, epoch, turn, case, no_shovel)
             finally:
-                lab.shutdown(proc, NAME)
+                try:
+                    lab.shutdown(proc, NAME)
+                finally:
+                    if proc.returncode is not None:
+                        qa_incidents.retain(game)
             check(proc.returncode==0, "Unclean shutdown")
         finally:
             mq.RUN = previous
@@ -638,6 +679,7 @@ if __name__ == "__main__":
     parser.add_argument("version")
     parser.add_argument("--turn", choices=["0", "1", "2", "3", "all"], default="0")
     parser.add_argument("--case", choices=CASES, default="standard")
+    parser.add_argument("--no-shovel", action="store_true", help="Require a verified hand-cut dirt opening")
     args = parser.parse_args()
 
     def interrupt(signum, frame):
@@ -648,9 +690,9 @@ if __name__ == "__main__":
     outcomes = []
     for turn in (range(4) if args.turn == "all" else [int(args.turn)]):
         try:
-            result = run(args.version, turn, args.case)
+            result = run(args.version, turn, args.case, args.no_shovel)
         except (Exception, KeyboardInterrupt) as exc:
-            result = dict(passed=False, version=args.version, turn=turn, case=args.case, reason=str(exc))
+            result = dict(passed=False, version=args.version, turn=turn, case=args.case, noShovel=args.no_shovel, reason=str(exc))
             if isinstance(exc, KeyboardInterrupt):
                 emit("verdict", **result)
                 sys.exit(1)
