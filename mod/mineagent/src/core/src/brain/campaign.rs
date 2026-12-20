@@ -4024,6 +4024,26 @@ impl Brain {
                 goal = Goal::Block(last.to);
                 surface_walk = Some(moves);
                 strategy = "leave_aquifer_lip";
+            } else if recover_lake && ids.as_slice()==["water"] && stage.s("goal")==Some("credits")
+                && exit.is_none() && origin.y>=92 && !buried(w,origin)
+                && s.integrated && !s.creative && s.health>=14. && s.food>=12
+                && s.hurt_time==0 && s.damage_taken==0. && !s.using_item
+                && s.count("bucket")>0 && s.count("water_bucket")==0
+                && let Some(&(crest,_))=c.surface_surveys.iter().rev().find(|&&(p,t)|
+                    s.tick>=t && s.tick-t<600 && p.y>=96 && (1..=4).contains(&(p.y-origin.y))
+                        && (1..=36).contains(&horizontal_dist_sqr(p,origin)))
+                && let Some(moves)=forage_exit::away_from(s,w,span,&c.surface_surveys,crest)
+                && let Some(last)=moves.last()
+                && last.to.y<=origin.y && !moves.iter().any(|m|m.to==crest)
+            {
+                // A two-step ridge descent resets the stationary watchdog.
+                // On a blocked lower handoff, leave the old crest behind on
+                // reversible ground before trying to climb right back up.
+                c.remember_surface(origin,s.tick);
+                c.remember_surface(last.to,s.tick);
+                goal=Goal::Block(last.to);
+                surface_walk=Some(moves);
+                strategy="leave_bank_pocket";
             } else if recover_lake && exit.is_none() && origin.y >= 48 && !buried(w, origin)
                 && let Some(m) = upwards_step(s, w, c.heading, None)
             {
@@ -4158,7 +4178,10 @@ impl Brain {
                 && stage.b("explore")!=Some(false) && c.stationary_surveys>=1
                 && let Some(moves)=ridge::descent(s,w,self.extra.settings.max_fall)
                 && let Some(last)=moves.last()
+                && !(seek_lake && ids.as_slice()==["water"] && c.surface_surveys.iter().any(|&(p,t)|
+                    p==last.to && s.tick>=t && s.tick-t<600))
             {
+                if seek_lake && ids.as_slice()==["water"] {c.remember_surface(last.to,s.tick);}
                 c.remember_surface(origin,s.tick);
                 goal=Goal::Block(last.to);
                 surface_walk=Some(moves);
@@ -7707,6 +7730,39 @@ mod tests {
         assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place && !b.nav.settings.allow_water);
         assert_eq!(c.lake_legs, 37);
         assert!(c.survey_lakes(&stage));
+    }
+
+    #[test]
+    fn water_scout_exits_below_a_recent_crest_instead_of_reversing_the_descent() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut b,mut s,mut w)=fixture();
+            s.integrated=true;
+            s.pos.y=94.;
+            w.ground=94;
+            s.inventory[0]=Some(Item::new("bucket",2));
+            let p=s.feet();
+            let crest=p.offset(2*dx,2,2*dz);
+            w.set(p.offset(dx,0,dz),"stone");
+            w.set(crest.down(),"stone");
+            w.set(crest.down().down(),"stone");
+            let stage=goal("credits").with("freshWorld",true);
+            let hint=Json::obj().with("kind","scout").with("seekLake",true).with("lookFor",vec!["water"]);
+            start(&mut b,&s,&w,stage.clone());
+            let mut c=b.campaign.take().unwrap();
+            c.remember_surface(p,s.tick);
+            c.remember_surface(crest,s.tick);
+            c.last_survey=Some(p);
+            c.stationary_surveys=1;
+            c.lake_recovery.origin=Some(p);
+            c.lake_recovery.retries=1;
+            c.last=Json::obj();
+            b.scout(&mut c,&s,&w,&stage,&hint);
+            assert_eq!(c.last.s("strategy"),Some("leave_bank_pocket"),"{}",c.last);
+            let end=b.nav.moves.last().unwrap().to;
+            assert!(end.y<=p.y && horizontal_dist_sqr(end,crest)>horizontal_dist_sqr(p,crest));
+            assert_eq!(c.lake_legs,1);
+            assert!(b.nav.moves.iter().all(|m|m.place.is_none() && m.breaks.is_empty()));
+        }
     }
 
     #[test]
