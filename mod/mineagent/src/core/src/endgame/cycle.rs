@@ -3,6 +3,7 @@
 mod elevated;
 mod hybrid;
 mod repeat;
+mod ring;
 
 use super::*;
 use crate::{
@@ -493,6 +494,8 @@ pub(super) struct Cycle {
     site: Option<Site>,
     spent: Option<Site>,
     sidestep: Option<(Site, u64)>,
+    ring: Option<ring::Turn>,
+    ring_aim: Option<BlockPos>,
     shifts: u8,
     corner_replacements: u8,
     staging_since: Option<u64>,
@@ -1780,6 +1783,13 @@ impl Cycle {
                 return self.lift_tick(s, w);
             }
         }
+        if self.ring.is_some() {
+            let input = self.ring_input(s,w);
+            if input.is_none() {
+                self.stop("interrupted_inner_turn");
+            }
+            return input;
+        }
         if let Some((from, start)) = self.sidestep {
             let to = self.site?;
             if s.tick.saturating_sub(start) > 12
@@ -1839,6 +1849,9 @@ impl Cycle {
             self.turn_step = Some((s.tick, new_site, step));
             return None;
         }
+        if self.start_ring(s,w,site) {
+            return self.ring_input(s,w);
+        }
         let primed = self
             .fine_prep
             .take()
@@ -1849,8 +1862,9 @@ impl Cycle {
         // Navigation may stop on the rear edge of this block. Settle
         // against the rim before assessing cover at the measured position.
         let outward = site.outward();
-        let mirror = site.corner() && self.shifts > 0;
-        let inset = mirror && self.inset_after_blast(s,w,site);
+        let inner = self.ring_aim == Some(site.foot);
+        let mirror = site.corner() && (self.shifts > 0 || inner);
+        let inset = inner || mirror && self.inset_after_blast(s,w,site);
         let target = if inset {
             site.inset_target()
         } else if mirror {
@@ -1864,7 +1878,7 @@ impl Cycle {
                 return Some(hold());
             }
             let tolerance = if inset { 0.022 } else if mirror { 0.033 } else { 0.038 };
-            let escaping_fire = inset && self.placing.is_none() && offset.length() > tolerance
+            let escaping_fire = inset && !inner && self.placing.is_none() && offset.length() > tolerance
                 && (offset.dot(outward) > 0.025 || offset.dot(site.tangent()) > 0.08);
             if mirror && !escaping_fire && !site.clear_shift(w, s.pos, target) {
                 self.stop("blocked_corner_shift");
@@ -1976,7 +1990,11 @@ impl Cycle {
             // Fire on our verified spent pair is not a permanent blockage.
             // Keep the same covered stance until the scan settles so that
             // growl_turn can recheck an adjacent route. No blind placement.
-            if s.dragon_phase == Some(6) && self.turns == 0 && self.walks < 4
+            // The first growl packet can still report the last scan velocity.
+            // Give the jaw three ticks to settle before rejecting the turn.
+            if (s.dragon_phase == Some(6) || s.dragon_phase == Some(7)
+                && self.growl_since.is_some_and(|at| s.tick.saturating_sub(at) < 3))
+                && self.turns == 0 && self.walks < 4
                 && s.health >= 16. && self.clear_spent_corner(s, w, site)
             {
                 self.status = Some("watching_perch_turn");
@@ -2057,6 +2075,7 @@ mod tests {
     mod hybrid_trials;
     mod repeat_perch;
     mod inset;
+    mod ring_turn;
     use super::*;
     use crate::sim::GridWorld;
 
