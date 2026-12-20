@@ -3638,7 +3638,12 @@ impl<'a> Survey<'a> {
             if crate::speedcast::igniter(s).is_none() {
                 return Some(self.lake_ignition());
             }
-            if crate::inventory::throwaway_count(s) >= crate::speedcast::MIN_BLOCKS && (sources < 10 || !water) {
+            // A failed preview rejects this stance, not the entire lake.
+            // The level source count changes on a single stair step. Using
+            // it to switch to diamond mining here sends a funded survey
+            // back down the same stair it will immediately climb again.
+            // Let the campaign try other banks within its existing budget.
+            if crate::inventory::throwaway_count(s) >= crate::speedcast::MIN_BLOCKS {
                 return Some(Self::lake_scout(water));
             }
         }
@@ -5521,6 +5526,45 @@ mod tests {
         assert_eq!(kind(&s,mining("portal")), "speedcast");
         s.inventory[7] = Some(Item::new("obsidian",10));
         assert_eq!(kind(&s,mining("portal")), "build_portal");
+    }
+
+    #[test]
+    fn rejected_lake_stance_keeps_the_survey_across_stairs_until_budget_or_cast() {
+        let mut s = snapshot(&[
+            ("stone_pickaxe", 1), ("stone_axe", 1), ("iron_chestplate", 1), ("shield", 1),
+            ("cooked_mutton", 2), ("water_bucket", 1), ("bucket", 1), ("flint_and_steel", 1),
+            ("cobblestone", 64), ("crafting_table", 1), ("furnace", 1), ("oak_log", 4),
+        ]);
+        s.integrated = true;
+        let args = mining("dragon").with("freshWorld", true).with("fastStart", true)
+            .with("creditsRun", true).with("surveyLakes", true).with("allowPlace", true);
+        let mut w = GridWorld::flat();
+        let lip = s.pos;
+        let step = s.feet().offset(-1, -1, 0);
+        w.set(step, "air");
+        // Enough level sources, but no usable face for a bucket from the lip.
+        for x in 2..=5 {
+            for z in -2..=2 {
+                w.set(BlockPos::new(x, 63, z), "lava");
+                w.set(BlockPos::new(x, 64, z), "bedrock");
+            }
+        }
+        for pos in [Vec3::new(-0.5, 63., 0.5), lip] {
+            s.pos = pos;
+            let plan = go(&s, &w, args.clone());
+            assert_eq!(next(&plan).b("seekLake"), Some(true), "{plan}");
+            assert_eq!(next(&plan).get("lookFor"), Some(&Json::from(vec!["lava"])));
+        }
+        let spent = go(&s, &w, args.clone().with("surveyLakes", false));
+        assert_eq!(spent.s("stage"), Some("iron"), "{spent}");
+        w.set(step, "stone");
+        for x in 2..=5 {
+            for z in -2..=2 {
+                w.set(BlockPos::new(x, 64, z), "air");
+            }
+        }
+        let open = go(&s, &w, args);
+        assert_eq!(next(&open).s("kind"), Some("speedcast"), "{open}");
     }
 
     #[test]
