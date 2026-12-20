@@ -152,3 +152,95 @@ fn high_opening_requires_lateral_reach_as_well_as_descent() {
     assert!(opportunity(&s, site, true));
     assert!(!c.stranded_opening(&s, site));
 }
+
+// Trial 22 motion sample beginning at 1465. The contact scan at 1469
+// independently measured a close pass. Client reads span multiple ticks,
+// so the invented receipt timing below tests eligibility, not a scored hit.
+fn inbound_arc() -> (Cycle, Snapshot, GridWorld, Json) {
+    let (mut c, mut s, w, stage) = opening();
+    s.tick = 1465;
+    c.descent = Some(1315);
+    s.entities[0].pos = Vec3::new(-0.756068, 67.341481, 8.048846);
+    s.entities[0].vel = Vec3::new(1.033242, -0.055341, 0.521385);
+    s.entities[1].pos = Vec3::new(-0.805139, 67.402515, 7.051923);
+    s.entities[1].vel = Vec3::new(0.825100, -0.058281, 0.501487);
+    s.entities.push(EntityInfo {
+        id: 102,
+        kind: "minecraft:ender_dragon".into(),
+        alive: true,
+        health: Some(200.),
+        width: 5.,
+        height: 3.,
+        pos: Vec3::new(-1.050451, 67.266846, 2.068243),
+        vel: Vec3::new(-0.215394, -0.083650, 0.401923),
+        ..Default::default()
+    });
+    (c, s, w, stage)
+}
+
+#[test]
+fn inbound_arc_prepares_before_crossing_but_only_live_receipts_authorize_use() {
+    let (mut c, mut s, mut w, stage) = inbound_arc();
+    let site = c.site.unwrap();
+    assert!(!opportunity(&s, site, true));
+    assert!(c.opening_arc(&s, &w, site));
+    let aim = c.tick(&s, &w, &stage).unwrap();
+    assert!(!aim.use_click);
+    pick(&mut s, &w, aim);
+    assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+    assert_eq!(c.arc_placement, Some(s.tick));
+    for (q, part) in [(site.foot, "foot"), (site.head, "head")] {
+        w.set(q, &format!("red_bed[facing=south,part={part}]"));
+    }
+    s.inventory[0] = None;
+    s.tick += 1;
+    c.observe(&s, &w);
+    let aim = c.tick(&s, &w, &stage).unwrap();
+    pick(&mut s, &w, aim);
+    s.tick += 3;
+    c.observe(&s, &w);
+    assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+    // Independent geometry sample. Motion was not recorded at this tick.
+    s.entities[0].pos = Vec3::new(4.065, 66.861, 3.221);
+    s.entities[1].pos = Vec3::new(3.072, 66.939, 3.319);
+    s.entities[0].vel = Vec3::ZERO;
+    s.entities[1].vel = Vec3::ZERO;
+    assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+    assert_eq!((c.placed, c.uses, c.confirmed), (1, 1, 0));
+}
+
+#[test]
+fn inbound_arc_rejects_untrusted_motion_obstacles_and_late_or_unsafe_attempts() {
+    for reason in [
+        "health", "motion", "missing", "blocked", "high", "perched", "second", "danger", "late",
+        "reversed",
+    ] {
+        let (mut c, mut s, mut w, _) = inbound_arc();
+        let site = c.site.unwrap();
+        match reason {
+            "health" => s.health = 15.,
+            "motion" => s.entities[2].vel.x += 0.2,
+            "missing" => {
+                s.entities.pop();
+            }
+            "blocked" => w.set(site.head.up(), "stone"),
+            "high" => s.entities.iter_mut().for_each(|e| e.pos.y += 1.),
+            "perched" => c.perched = true,
+            "second" => c.uses = 1,
+            "danger" => s.entities.push(EntityInfo {
+                id: 103,
+                kind: "area_effect_cloud".into(),
+                alive: true,
+                pos: s.pos.add(Vec3::new(0., 0., 15.)),
+                vel: Vec3::new(0., 0., -1.),
+                ..Default::default()
+            }),
+            "late" => c.descent = Some(s.tick - 395),
+            _ => s.entities.iter_mut().for_each(|e| {
+                e.vel.x *= -1.;
+                e.vel.z *= -1.;
+            }),
+        }
+        assert!(!c.opening_arc(&s, &w, site), "{reason}");
+    }
+}

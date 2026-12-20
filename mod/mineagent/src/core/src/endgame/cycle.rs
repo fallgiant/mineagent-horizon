@@ -1,5 +1,6 @@
 //! One scored window at the sealed End podium. No guessed beds, phase
 //! timers or scripted hits: every click still goes through the client pick.
+mod approach_arc;
 mod elevated;
 mod hybrid;
 mod repeat;
@@ -515,6 +516,7 @@ pub(super) struct Cycle {
     drained_at: Option<u64>,
     scan: [Option<Scan>; 4],
     scan_vetoes: u32,
+    arc_placement: Option<u64>,
     turn_step: Option<(u64, Site, Step)>,
     turns: u8,
     lift_turn: bool,
@@ -564,6 +566,7 @@ impl Cycle {
             .with("perchTick", self.first_perch.map(|(tick, _)| tick))
             .with("perchTurns", self.turns)
             .with("scanVetoes", self.scan_vetoes)
+            .with("arcPlacementTick", self.arc_placement)
             .with("liftTurn", self.lift_turn)
             .with("lastHazard", self.last_hazard.map(|(reason, _)| reason))
             .with("lastHazardTick", self.last_hazard.map(|(_, tick)| tick))
@@ -2026,11 +2029,13 @@ impl Cycle {
                 wrap_degrees(yaw - s.yaw).abs() < 0.75 && (pitch - s.pitch).abs() < 0.75;
         }
         input.sneak = false;
+        let linear = opportunity(s, site, true);
+        let arc = input.use_click && !linear && self.opening_arc(s, w, site);
         input.use_click &= input
             .yaw
             .is_some_and(|yaw| wrap_degrees(yaw - s.yaw).abs() < 4.)
             && interact::reachable(s, site.foot.down())
-            && opportunity(s, site, true)
+            && (linear || arc)
             // A placement receipt and three settled ticks must still fit.
             && self.within_window(s, s.tick.saturating_add(4))
             && self.followup_range(s, site, s.tick.saturating_add(4))
@@ -2057,6 +2062,7 @@ impl Cycle {
             input.use_click = false;
         }
         if input.use_click {
+            if arc { self.arc_placement = Some(s.tick); }
             if reuse {
                 self.corner_replacements += 1;
             }
