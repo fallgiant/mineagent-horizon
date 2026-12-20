@@ -336,6 +336,7 @@ pub(super) struct Campaign {
     ignition_crafted: bool,
     return_for_handles: bool,
     ore_surveys: Vec<BlockPos>,
+    shelf_attempts: Vec<BlockPos>,
     ore_mouth: Option<BlockPos>,
     wet_probe: Option<(BlockPos, u64)>,
     surface_surveys: VecDeque<(BlockPos, u64)>,
@@ -1034,6 +1035,7 @@ impl Brain {
             ignition_crafted: false,
             return_for_handles: false,
             ore_surveys: Vec::new(),
+            shelf_attempts: Vec::new(),
             ore_mouth: None,
             wet_probe: None,
             surface_surveys: VecDeque::new(),
@@ -1397,6 +1399,9 @@ impl Brain {
                     !vertical::retain_gravel_branch(s,w,&self.nav.moves)
                 } else if c.last.b("gravelLift") == Some(true) {
                     !vertical::retain_gravel_exit(s, w, &self.nav.moves)
+                } else if c.last.s("strategy") == Some("shelf_descent") {
+                    self.nav.moves.iter().skip(self.nav.index).take(2)
+                        .any(|m| !super::prospect::shelf::retain(s,w,m))
                 } else if c.last.s("strategy") == Some("shaft_down") {
                     // The executor may advance over the completed move and
                     // issue the next swing on this very landing tick.
@@ -2667,6 +2672,7 @@ impl Brain {
         c.lake_legs = 0;
         c.deep_lake = Default::default();
         c.lake_rearmed = false;
+        c.shelf_attempts.clear();
         c.ignition_approached = false;
         c.ignition_recycled = false;
         c.ignition_crafted = false;
@@ -3366,6 +3372,7 @@ impl Brain {
         c.stationary_surveys = if c.last_survey.replace(origin) == Some(origin) {
             c.stationary_surveys.saturating_add(1)
         } else { 0 };
+        if c.stationary_surveys == 0 { c.shelf_attempts.clear(); }
         let mut survey_angle = None;
         let pending = c.survey_pending.take();
         if let Some(from) = c.search_origin.take() {
@@ -4279,6 +4286,25 @@ impl Brain {
                 surface_walk = Some(moves);
                 strategy = "shaft_down";
             }
+        } else if fresh_scout && stage.s("goal") == Some("credits")
+            && stage.b("explore") != Some(false) && c.shelf_attempts.len() < 4
+            && (ids.contains(&"diamond_ore") || ids.contains(&"deepslate_diamond_ore")
+                || ids.contains(&"obsidian"))
+            && let Some(moves) = super::prospect::shelf::route(s,w,&c.ore_surveys,
+                &c.shelf_attempts, if ids.contains(&"obsidian") { -48 } else { -52 })
+        {
+            // When a cave ceiling blocks every straight descent, keep
+            // the roof intact until there is a known lower landing. If
+            // the leg fails without moving, try a different first column.
+            let first = moves[0].to;
+            c.shelf_attempts.push(BlockPos::new(first.x,origin.y,first.z));
+            c.trail.observe(s,w,true);
+            if c.stair_exit.as_ref().is_none_or(|(dim,p)| dim != &s.dimension || p.y < origin.y) {
+                c.stair_exit = Some((s.dimension.clone(),origin));
+            }
+            goal = Goal::Block(moves.last().unwrap().to);
+            surface_walk = Some(moves);
+            strategy = "shelf_descent";
         } else if allow_break && stage.b("freshWorld") == Some(true)
             && next.s("kind") == Some("scout") && ids.contains(&"iron_ore")
             && let Some(m) = gravel_bypass(s, w, &c.ore_surveys)
@@ -4292,7 +4318,8 @@ impl Brain {
             strategy = "cut_return_step";
             return_step = Some(m);
         } else if allow_break && stage.b("freshWorld") == Some(true)
-            && next.s("kind") == Some("scout") && ids.contains(&"iron_ore")
+            && next.s("kind") == Some("scout")
+            && (ids.contains(&"iron_ore") || ids.contains(&"diamond_ore") || ids.contains(&"deepslate_diamond_ore"))
             && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
             && s.health >= 12. && s.food >= 12
             && let Some(moves) = return_path::branch_ascent(s, w, &c.ore_surveys)
@@ -4639,10 +4666,10 @@ impl Brain {
             goal,
             NavSettings {
                 allow_break: allow_break && !gravel_lift && (!precision || stair || dune_return
-                    || strategy=="rejoin_gravel_gallery" && surface_walk.as_ref().is_some_and(|v|v.iter().any(|m|!m.breaks.is_empty())) || matches!(strategy, "leave_ridge_shelf" | "leave_wet_bank" | "leave_aquifer_lip" | "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
+                    || strategy=="rejoin_gravel_gallery" && surface_walk.as_ref().is_some_and(|v|v.iter().any(|m|!m.breaks.is_empty())) || matches!(strategy, "leave_ridge_shelf" | "leave_wet_bank" | "leave_aquifer_lip" | "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down" | "shelf_descent")),
                 allow_place: dune_return || strategy == "shaft_up" || stage.b("allowPlace").unwrap_or(false)
                     && return_step.is_none() && !precision && !stair && !food_search,
-                allow_sprint: sprint && !gravel_lift && !matches!(strategy,"leave_ridge_shelf" | "leave_aquifer_lip") && (shortcut || !matches!(strategy, "leave_stone_stair" | "rejoin_gravel_gallery" | "revisit_iron" | "deep_lake_probe" | "rejoin_lake_probe" | "leave_bank_pocket")
+                allow_sprint: sprint && !gravel_lift && !matches!(strategy,"shelf_descent" | "leave_ridge_shelf" | "leave_aquifer_lip") && (shortcut || !matches!(strategy, "leave_stone_stair" | "rejoin_gravel_gallery" | "revisit_iron" | "deep_lake_probe" | "rejoin_lake_probe" | "leave_bank_pocket")
                     && return_step.is_none() && !barren && !stair && !food_search && !bank_search && strategy != "recover_footing"),
                 no_break: protected,
                 allow_water: false,
@@ -4658,7 +4685,7 @@ impl Brain {
         );
         if allow_break && stage.s("goal") == Some("credits") && stage.b("freshWorld") == Some(true)
             && (ids.contains(&"diamond_ore")
-                && matches!(strategy, "stone_stair" | "shaft_down" | "prospect_level" | "descend_in_segments")
+                && matches!(strategy, "stone_stair" | "shaft_down" | "prospect_level" | "shelf_descent")
                 // Preserve the last iron pick on the return for handles.
                 // Replacing it would require another iron and fuel trip.
                 || matches!(strategy, "shaft_up" | "cut_return_step")
@@ -5676,25 +5703,8 @@ fn survey_with_depth(
     if dig && let Some(p) = stone_stair(s, w, ids, heading) {
         return Some((Goal::Block(p), "stone_stair"));
     }
-    if dig
-        && (diamond || obsidian)
-        && !heading.is_multiple_of(4)
-        && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
-        && s.health >= 12.
-        && s.food >= 12
-        && s.on_ground
-        && footing(w, origin)
-        && s.inventory.iter().take(36).flatten().any(|it| {
-            matches!(it.short(), "iron_pickaxe" | "diamond_pickaxe" | "netherite_pickaxe")
-                && it.durability_left().is_some_and(|uses| uses >= 24)
-        })
-    {
-        let depth = if diamond { -52 } else { -48 };
-        let y = (origin.y - 6).max(depth).max(w.min_y() + 6);
-        if y < origin.y {
-            return Some((Goal::YLevel(y), "descend_in_segments"));
-        }
-    }
+    // A Y-only request cannot prove that the intervening cave has
+    // a reachable floor. The campaign tries a checked shelf walk next.
     None
 }
 
@@ -11380,6 +11390,51 @@ mod tests {
         assert!(stone_stair(&s, &soil_lane(6).world, &ids, 1).is_none());
         s.inventory[0] = None;
         assert!(stone_stair(&s, &sim.world, &ids, 1).is_none());
+    }
+
+    #[test]
+    fn stalled_diamond_scout_crosses_supported_roof_instead_of_retrying_a_depth() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut b, mut s, mut w) = fixture();
+            s.pos.y = 88.;
+            s.integrated = true;
+            s.inventory[2] = Some(Item::new("iron_pickaxe", 1));
+            let f = s.feet();
+            w.set(f.down(), "stone");
+            // There is no supported tread under the first five columns.
+            // An open shaft overhead cannot turn a cave into a landing.
+            for i in 1..=6 {
+                for y in -1..=2 { w.set(f.offset(dx*i,y,dz*i), "stone"); }
+            }
+            let landing = f.offset(6*dx,-1,6*dz);
+            w.set(landing.down(), "stone");
+            let stage = goal("credits").with("freshWorld", true);
+            start(&mut b, &s, &w, stage.clone());
+            let mut c = b.campaign.take().unwrap();
+            c.heading = 1;
+            c.last = Json::obj();
+            c.last_survey = Some(f);
+            c.stationary_surveys = 5;
+            let hint = Json::obj().with("kind","scout").with("nearbyMatches",0)
+                .with("lookFor",vec!["diamond_ore","deepslate_diamond_ore"]);
+            b.scout(&mut c,&s,&w,&stage,&hint);
+            assert_eq!(c.last.s("strategy"),Some("shelf_descent"),"{}",c.last);
+            assert!(matches!(b.nav.goal, Some(Goal::Block(p)) if p == landing));
+            assert_eq!(b.nav.moves.len(),6);
+            assert!(b.nav.segment_complete && b.nav.settings.allow_break && !b.nav.settings.allow_place);
+            assert_eq!(b.nav.moves.last().unwrap().kind,crate::path::MoveKind::Descend);
+            // No progress on that route. A slightly longer corridor
+            // is now loaded in the opposite direction.
+            b.nav.stop();
+            b.nav_task = None;
+            for i in 1..=7 {
+                for y in -1..=2 { w.set(f.offset(-dx*i,y,-dz*i), "stone"); }
+            }
+            let other = f.offset(-7*dx,-1,-7*dz);
+            w.set(other.down(), "stone");
+            b.scout(&mut c,&s,&w,&stage,&hint);
+            assert!(matches!(b.nav.goal, Some(Goal::Block(p)) if p == other), "{}",c.last);
+        }
     }
 
     #[test]
