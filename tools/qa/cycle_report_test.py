@@ -1,7 +1,13 @@
 """Synthetic receipts only. No launches, saves or live control."""
+import contextlib
+import io
+import json
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from cycle_report import analyze, damage
+from cycle_report import analyze, comparison, damage, main
 from dragon_report_test import wrapper
 
 
@@ -108,6 +114,134 @@ class CycleSummary(unittest.TestCase):
         rows = fixture()
         rows[3]["trace"][-1]["hp"] = None
         self.assertIsNone(analyze(rows)["corroboratedOutcome"])
+
+
+def supplied(mixed=False):
+    from end_fallback import measure
+    from end_mixed_test import mixed_rows
+    rows = mixed_rows()
+    result = rows[-4]
+    rows[-1]["serverDamage"] = server(("minecraft:bad_respawn_point", 2))
+    result.update(seconds=5.1)
+    report = dict(beforePerch=1, firstPerch=0, bossDamage=40, bossBefore=200, bossAfter=160,
+                  useTick=6, arrivalTick=1, approachTick=2, descentTick=3, perchTick=None)
+    result["campaign"]["dragonCycle"].update(report)
+    for row in rows:
+        if row["event"] == "sample":
+            row["gameTick"] = row["observations"]["clientTick"]
+            row["dragonCycle"].update(report)
+    if mixed:
+        rows.extend([dict(event="mixed_metrics", **measure(rows, mixed=True)),
+                     dict(event="mixed_audit", outcome="supplied_mixed_win", warmStart=False,
+                          dragonKilled=True, seenCredits=True),
+                     dict(event="verdict", outcome="supplied_mixed_win", passed=True,
+                          requireMixed=True, ironKit=True, version="test")])
+    else:
+        del rows[0]["mixedFight"]
+        del rows[-2]
+        result.update(ok=False, stoppedEarly=True, cycleFailure="budget")
+        result["campaign"].update(complete=False, creditsSeen=False, phase="endgame")
+        rows[-4].update(screen="playing")
+    return [dict(r, supplied=True, creditsEligible=False, epoch="session",
+                 instance="mineagent-lab-3", suite="cycle") for r in rows]
+
+
+class Comparison(unittest.TestCase):
+    def test_native_hits_are_not_summed_across_polling_or_confused_with_fallback(self):
+        r = comparison(supplied())
+        self.assertIsNone(r["outcome"])
+        self.assertFalse(r["creditsEligible"])
+        self.assertEqual(r["timing"]["firstTerminalSampleTick"], 21)
+        self.assertEqual(r["timing"]["gameTicks"], 93)
+        self.assertEqual(r["firstWindow"]["observedHits"], [dict(hit=1, useTick=6, hpLost=40)])
+        self.assertEqual(r["firstWindow"]["cause"], "budget")
+        self.assertGreater(r["bossWitness"]["observedLoss"], r["firstWindow"]["nativeDamage"])
+        self.assertEqual(r["player"]["bedDamageTaken"], 2)
+
+    def test_mixed_win_needs_recomputed_metrics_and_persisted_evidence(self):
+        self.assertEqual(comparison(supplied(True))["outcome"], "supplied_mixed_win")
+        for index, change in [(-1, dict(passed=False)), (-2, dict(seenCredits=False)),
+                              (-3, dict(afterClearDamage=500)), (3, dict(lost=6))]:
+            rows = supplied(True)
+            rows[index].update(change)
+            with self.assertRaises((ValueError, RuntimeError)):
+                comparison(rows)
+
+    def test_skipped_first_hit_never_infers_a_tick_or_damage_split(self):
+        rows = supplied()
+        for r in rows:
+            if r["event"] == "sample":
+                r.update(beds=3)
+                c = r["dragonCycle"]
+            elif r["event"] == "result":
+                c = r["campaign"]["dragonCycle"]
+            else:
+                continue
+            c.update(placed=3, uses=2, confirmed=2, firstPerch=1, bossDamage=75)
+        first = comparison(rows)["firstWindow"]
+        self.assertEqual((first["unfired"], first["unconfirmed"], first["missingHitDetails"]), (1, 0, 1))
+        self.assertEqual(first["observedHits"], [dict(hit=2, useTick=6, hpLost=40)])
+
+    def test_accelerated_clocks_separate_wall_seconds_and_recorded_ticks(self):
+        from end_arena import timing
+        rows = supplied()
+        rows[0]["speed"] = dict(rate=100, multiplier=5)
+        for row in rows:
+            if row["event"] == "sample":
+                row["gameTick"] *= 5
+        rows[-3]["timing"] = timing(rows[1], rows[-4])
+        t = comparison(rows)["timing"]
+        self.assertEqual((t["effectiveTPS"], t["gameSeconds"], t["wallSeconds"]), (100, 23.25, 5.1))
+        rows[-3]["timing"]["gameTicks"] -= 1
+        with self.assertRaises(RuntimeError):
+            comparison(rows)
+
+    def test_unconfirmed_use_is_not_credited_even_if_witness_hp_falls(self):
+        rows = supplied()
+        for row in rows:
+            if row["event"] == "sample":
+                c = row["dragonCycle"]
+            elif row["event"] == "result":
+                c = row["campaign"]["dragonCycle"]
+            else:
+                continue
+            c.update(confirmed=0, beforePerch=0, bossAfter=None, bossDamage=0)
+        first = comparison(rows)["firstWindow"]
+        self.assertEqual(first["observedHits"], [])
+        self.assertEqual((first["nativeDamage"], first["unconfirmed"], first["unfired"]), (0, 1, 0))
+
+    def test_invalid_scope_damage_clocks_receipts_or_counters_fail_closed(self):
+        for case in ["scope", "restore", "trace", "tick", "clock", "hp", "stock", "damage", "hit", "duplicate"]:
+            rows = supplied()
+            if case == "scope": rows[1]["epoch"] = "other"
+            if case == "restore": rows.pop()
+            if case == "trace": rows[-2]["trace"] = []
+            if case == "tick": rows[2]["gameTick"] = 0
+            if case == "clock": rows[-3]["timing"] = dict(gameTicks=42)
+            if case == "hp": rows[1]["dragonCycle"]["bossAfter"] = float("nan")
+            if case == "stock": rows[-4]["beds"] = 6
+            if case == "damage": del rows[-1]["serverDamage"]
+            if case == "hit": rows[1]["dragonCycle"]["confirmed"] = True
+            if case == "duplicate": rows.append(rows[-1])
+            with self.subTest(case=case), self.assertRaises((KeyError, ValueError, RuntimeError)):
+                comparison(rows)
+
+    def test_independent_errors_never_echo_paths_or_raw_values(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "private-name"
+            rows = supplied()
+            for row in rows:
+                row["epoch"] = "private-key"
+            rows[-3]["cycleFailure"] = rows[-3]["campaign"]["dragonCycle"]["status"] = "private-token"
+            rows[-4]["dragonCycle"]["status"] = "private-token"
+            path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            output = io.StringIO()
+            with patch("sys.argv", ["report", str(path)+".missing", str(path)]), contextlib.redirect_stdout(output):
+                self.assertEqual(main(), 1)
+            self.assertNotIn("private", output.getvalue())
+            failed, parsed = map(json.loads, output.getvalue().splitlines())
+            self.assertEqual(failed["error"], "invalid_or_incomplete_evidence")
+            self.assertEqual(parsed["firstWindow"]["cause"], "other")
 
 
 if __name__ == "__main__":

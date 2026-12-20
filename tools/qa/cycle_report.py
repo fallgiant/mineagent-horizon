@@ -1,5 +1,8 @@
 """Offline End diagnostics. Run python3 -B tools/qa/cycle_report.py dimension*.jsonl
 
+The CLI compares first bed windows in input order, never by filename.
+Observed HP loss/healing span the whole fight and include other weapons.
+They skip gaps over eight ticks and are not native bed damage receipts.
 Only a recorded and replayed wrapper pass can count as a supplied win.
 A crystal rescue attempt means a witnessed cap clearance after the bed
 attempt stalled or fired. The harness may have stopped that attempt early.
@@ -11,7 +14,7 @@ import json
 import math
 from pathlib import Path
 
-from dragon_report import compact, number, replay
+from dragon_report import compact, number, replay, summarize_boss
 
 
 def damage(data):
@@ -116,18 +119,170 @@ def analyze(rows):
                 serverDamage=damage(proof["serverDamage"]), missingEvidence=proof["unverified"])
 
 
+def require(condition):
+    if not condition:
+        raise ValueError("Incomplete or contradictory trial evidence")
+
+
+def count(n):
+    require(type(n) is int and n >= 0)
+    return n
+
+
+def fallback_win(rows):
+    """Recompute the live fallback verdict, then require its independent saved audit."""
+    from dimension_lab import verify_fallback
+    mixed = rows[0].get("mixedFight") is True
+    key = "mixed" if mixed else "fallback"
+    tag = "requireMixed" if mixed else "requireFallback"
+    metrics, audit, verdict = rows[-3:]
+    expected = "supplied_" + key + "_win"
+    require([r["event"] for r in rows[-3:]] == [key+"_metrics", key+"_audit", "verdict"]
+            and verdict[tag] is True and verdict["passed"] is True and verdict["version"]
+            and verdict["ironKit"] is True and audit["dragonKilled"] is True
+            and audit["seenCredits"] is True and audit["warmStart"] is (not mixed)
+            and audit["outcome"] == verdict["outcome"] == expected)
+    scope = {"event", "epoch", "instance", "suite", "supplied", "creditsEligible"}
+    measured = {k: v for k, v in metrics.items() if k not in scope}
+    require(verify_fallback(rows[:-3], rows[0]["epoch"], measured, mixed=mixed) == expected)
+    return expected
+
+
+def comparison(rows):
+    """One supplied trial. Never manufacture a hit or win across samples."""
+    from dimension_lab import OVERWORLD, verify_speed
+    from end_arena import timing
+    proof = replay(rows)
+    require(proof["milestones"]["scopedWrapper"] and proof["suite"] == "cycle")
+    events = [r["event"] for r in rows]
+    repeated = {"sample", "cycle_ammo_loss", "inventory_gain", "cleared_cap"}
+    unique = [k for k in events if k not in repeated]
+    require(len(unique) == len(set(unique)))
+    result, = [r for r in rows if r["event"] == "result"]
+    witness, = [r["trace"] for r in rows if r["event"] == "cycle_trace"]
+    restored, = [r for r in rows if r["event"] == "restored"]
+    samples = [r for r in rows if r["event"] == "sample"]
+    header = rows[0]
+    require(restored["dimension"] == OVERWORLD and len(samples) >= 2
+            and events.index("result") < events.index("cycle_trace") < events.index("restored")
+            and events.index("result") == max(i for i, k in enumerate(events) if k == "sample") + 1
+            and type(result["ok"]) is bool and "failure" not in events)
+    if "speed" in header or "timing" in result:
+        verify_speed(rows, str(count(header["speed"]["rate"])))
+    clock = timing(samples[0], samples[-1])
+    require(result.get("timing", clock) == clock)
+    wall = number(result["seconds"])
+    require(wall >= samples[-1]["seconds"])
+    native = result["campaign"]["dragonCycle"]
+    fields = ("placed", "uses", "confirmed", "beforePerch", "firstPerch")
+    previous = [0]*len(fields)
+    first_terminal = None
+    last_tick = elapsed = -1
+    last_hit = 0
+    receipts = {}
+    for row in samples:
+        tick = count(row["gameTick"])
+        require(row["dimension"] == "minecraft:the_end" and tick >= last_tick
+                and number(row["seconds"]) > elapsed and row["seconds"] >= 0)
+        last_tick, elapsed = tick, row["seconds"]
+        c = row["dragonCycle"]
+        counts = [count(c[k]) for k in fields]
+        placed, uses, confirmed, inbound, perch = counts
+        require(all(a <= b for a, b in zip(previous, counts))
+                and placed >= uses >= confirmed == inbound + perch)
+        previous = counts
+        require(type(c["terminal"]) is bool and (first_terminal is None or c["terminal"]))
+        if c["terminal"] and first_terminal is None:
+            first_terminal = tick
+        if confirmed and uses == confirmed:
+            before, after = number(c["bossBefore"]), number(c["bossAfter"])
+            require(0 <= after < before <= 200 and 0 < count(c["useTick"]) <= tick)
+            loss = before - after
+            if confirmed not in receipts:
+                require(c["useTick"] > last_hit)
+                last_hit = c["useTick"]
+            receipt = dict(hit=confirmed, useTick=c["useTick"], hpLost=loss)
+            require(receipts.setdefault(confirmed, receipt) == receipt)
+    require(all(count(native[k]) == n for k, n in zip(fields, previous)))
+    supplied = count(header["inventory"]["white_bed"])
+    remaining = count(samples[-1]["beds"])
+    total = number(native["bossDamage"])
+    known = sum(r["hpLost"] for r in receipts.values())
+    require(placed <= supplied and remaining <= supplied - placed and total >= 0
+            and math.isclose(number(samples[-1]["dragonCycle"]["bossDamage"]), total, abs_tol=0.001)
+            and (total > 0) == (confirmed > 0)
+            and (known <= total or math.isclose(known, total, abs_tol=0.001))
+            and (len(receipts) < confirmed or math.isclose(known, total, abs_tol=0.001)))
+    require(witness and proof["tracking"]["distinctBossIds"] == 1
+            and any(r["hp"] is not None for r in witness))
+    for r in witness:
+        count(r["tick"])
+        if r["hp"] is not None:
+            require(0 <= number(r["hp"]) <= 200 and type(r["boss"]) is int)
+    observed = summarize_boss(witness, ticks=True)
+    server = damage(restored.get("serverDamage"))
+    require(server["verified"])
+    reason = native["status"]
+    require(isinstance(reason, str) and reason and result.get("cycleFailure", reason) == reason
+            and reason == samples[-1]["dragonCycle"]["status"]
+            and type(native["terminal"]) is bool and type(result.get("stoppedEarly", False)) is bool
+            and (native["terminal"] is True) == (first_terminal is not None))
+    outcome = proof["corroboratedSuppliedWin"]
+    if result["ok"]:
+        require(not result.get("stoppedEarly") and "cycleFailure" not in result
+                and proof["milestones"]["noDeathScreen"] and proof["milestones"]["campaignCredits"]
+                and result["campaign"]["creativeSeen"] is False and result["campaign"]["respawns"] == 0)
+    if result["ok"] and not outcome:
+        outcome = fallback_win(rows)
+    require(bool(outcome) == result["ok"] and (outcome or first_terminal is not None)
+            and (outcome or "verdict" not in events))
+    milestones = {k: None if native[k] is None else count(native[k])
+                  for k in ("arrivalTick", "approachTick", "descentTick", "perchTick")}
+    require(all(t is None or t <= last_tick for t in milestones.values()))
+    first_pair = next((b["start"] for b in observed["bedSightings"]
+                       if first_terminal is None or b["start"] <= first_terminal), None)
+    causes = {"budget", "blocked_corner_shift", "blocked", "window_closed", "exposure",
+              "corner_alignment", "no_verified_hit", "lost_bed_receipt", "landing_timeout",
+              "no_covered_route", "unsafe", "approach_timeout", "changed_bed"}
+    return dict(diagnosticOnly=True, supplied=True, creditsEligible=False,
+                outcome=outcome, stoppedEarly=result.get("stoppedEarly") is True,
+                style="mixed" if header.get("mixedFight") is True else
+                      "elevated" if header.get("elevatedRequested") is True else "ground",
+                timing=dict(**clock, wallSeconds=wall, requestedTPS=header.get("speed", {}).get("rate"),
+                            firstTerminalSampleTick=first_terminal,
+                            firstBedSeenTick=first_pair, **milestones),
+                firstWindow=dict(cause=reason if reason in causes else "other", stock=supplied,
+                                 placed=placed, uses=uses, confirmed=confirmed, inbound=inbound, perch=perch,
+                                 unfired=placed-uses, unconfirmed=uses-confirmed, nativeDamage=total,
+                                 observedHits=list(receipts.values()), missingHitDetails=confirmed-len(receipts)),
+                lastBedCount=remaining,
+                bossWitness=dict(observedLoss=observed["observedLoss"], observedHealing=observed["observedHealing"],
+                                 gaps=len(proof["tracking"]["gaps"])),
+                player={k: server[k] for k in ("lowerBoundOnly", "bedDamageTaken", "totalTaken")})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("logs", type=Path, nargs="+")
-    args = parser.parse_args()
-    for path in args.logs:
+    failed = False
+    for trial, path in enumerate(parser.parse_args().logs, 1):
         try:
             with path.open() as stream:
-                summary = analyze([json.loads(line) for line in stream])
-            print(json.dumps(compact(dict(file=str(path), **summary)), allow_nan=False))
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
-            parser.error(f"{path}: {exc}")
+                rows = [json.loads(line) for line in stream]
+            if rows[0].get("bedCycle") is True:
+                summary = comparison(rows)
+            else:
+                ordinary = analyze(rows)
+                summary = {k: ordinary[k] for k in ("diagnosticOnly", "supplied", "creditsEligible",
+                           "state", "route", "corroboratedOutcome", "lastSeconds")}
+            line = json.dumps(compact(dict(trial=trial, **summary)), allow_nan=False)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, RuntimeError,
+                OverflowError, ZeroDivisionError, AssertionError):
+            failed = True
+            line = json.dumps(dict(trial=trial, error="invalid_or_incomplete_evidence"))
+        print(line)
+    return int(failed)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
