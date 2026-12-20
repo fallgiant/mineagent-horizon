@@ -717,7 +717,7 @@ impl Cycle {
             self.first_perch = None;
         }
         if let Some(id) = self.late_opening
-            && (self.uses == 0 || self.uses == 1 && !self.perched)
+            && (self.uses == 0 || !self.perched)
             && (!matches!(s.dragon_phase, Some(3 | 6 | 7)) || self.window_ended
                 || parts(s).is_none_or(|(h,n)| h.id != id || h.health != n.health))
         {
@@ -828,10 +828,10 @@ impl Cycle {
                         && self.first_perch.is_some_and(|(_, boss)| boss == id))
                 && parts(s).is_some_and(|(h,n)| h.id == id && h.health == n.health);
         }
-        // A late opening can detonate just before +400 while the dragon
-        // is still descending. Keep only the current alignment frame until
-        // the same boss lands. A placement must also pass the +4 preview,
-        // which this bridge deliberately rejects.
+        // A late opening can hit before +400 and leave a replacement
+        // already confirmed when the timer expires. Preserve that pair
+        // and the covered stance until the same boss lands. New placement
+        // still requires the +4 preview, never granted by this branch.
         if let Some(id) = self.late_opening
             && !self.perched
             && tick == s.tick
@@ -839,11 +839,15 @@ impl Cycle {
             && s.dragon_phase == Some(3)
             && self.boss == Some(id)
             && self.phase == Some(3)
-            && self.confirmed == 1
-            && self.pre == 1
-            && self.uses == 1
-            && self.placed == 1
-            && self.placing.is_none()
+            && self.pre > 0
+            && self.pre == self.confirmed
+            && self.uses == self.confirmed
+            && match &self.placing {
+                None => self.placed == self.confirmed,
+                Some(p) => self.placed == self.confirmed + 1 && p.tick > self.use_tick
+                    && p.confirmed.is_some_and(|receipt| receipt >= p.tick
+                        && receipt <= start.saturating_add(400) && receipt <= s.tick),
+            }
             && !self.waiting
             && !self.window_ended
             && self.after.is_some_and(|hp| hp > 0.)

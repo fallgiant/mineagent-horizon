@@ -505,3 +505,118 @@ fn interrupted_or_unsafe_late_turn_never_renews_the_opening() {
         assert_eq!((c.uses, c.confirmed), (0, 0));
     }
 }
+
+// D17: the first explosion was verified at descent+369. Its replacement
+// was already visible at +390. The scan began after the +400 deadline.
+// Reuse the real podium pick and match both halves and remaining inventory.
+fn late_replacement() -> (Cycle, Snapshot, GridWorld, Json) {
+    let (mut c, mut s, w, stage) = late_ground_bed();
+    let start = c.descent.unwrap();
+    c.use_tick = start + 357;
+    c.pre = 1;
+    c.confirmed = 1;
+    c.uses = 1;
+    c.boss = Some(100);
+    c.before = Some(200.);
+    c.after = Some(167.24);
+    c.phase = Some(3);
+    c.spent = c.site;
+    c.placing = Some(Placed {
+        tick: start + 388,
+        id: "minecraft:red_bed".into(),
+        count: 5,
+        confirmed: None,
+    });
+    for slot in 2..=4 {
+        s.inventory[slot] = Some(Item::new("red_bed", 1));
+    }
+    s.tick = start + 390;
+    for e in &mut s.entities {
+        e.health = Some(170.24);
+    }
+    c.observe(&s, &w);
+    assert_eq!((c.placed, c.uses, c.confirmed), (2, 1, 1));
+    (c, s, w, stage)
+}
+
+#[test]
+fn confirmed_replacement_survives_late_landing_and_rearms_on_the_same_growl() {
+    let (mut c, mut s, mut w, stage) = late_replacement();
+    let site = c.site.unwrap();
+    let start = c.descent.unwrap();
+    s.tick = start + 401;
+    c.observe(&s, &w);
+    assert!(c.within_window(&s, s.tick));
+    assert!(!c.within_window(&s, s.tick + 4));
+    assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+
+    // Measured D17 geometry at +409 and +441. The scan is too far
+    // away. A stationary growl then brings the neck within 4.2 blocks.
+    s.tick = start + 409;
+    s.dragon_phase = Some(6);
+    s.entities[0].pos = Vec3::new(3.124, 64.849, 6.081);
+    s.entities[1].pos = Vec3::new(2.818, 64.885, 5.130);
+    c.observe(&s, &w);
+    let aim = c.tick(&s, &w, &stage).unwrap();
+    assert!(!aim.use_click);
+    pick(&mut s, &w, aim);
+    s.tick = start + 441;
+    s.dragon_phase = Some(7);
+    s.entities[0].pos = Vec3::new(-0.132, 65.084, 6.272);
+    s.entities[1].pos = Vec3::new(0.064, 65.084, 5.291);
+    c.observe(&s, &w);
+    assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+    assert_eq!((c.placed, c.uses, c.confirmed), (2, 2, 1));
+
+    // Synthetic hit receipt. A same-corner third placement can now be
+    // prepared during the cooldown. Neither timing limit is renewed.
+    for p in [site.foot, site.head] { w.set(p, "air"); }
+    for e in &mut s.entities { e.health = Some(131.); }
+    s.tick += 5;
+    s.selected = 1;
+    s.crosshair = None;
+    c.observe(&s, &w);
+    assert_eq!((c.pre, c.first, c.confirmed), (1, 1, 2));
+    let aim = c.tick(&s, &w, &stage).unwrap();
+    pick(&mut s, &w, aim);
+    s.tick += 1;
+    assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+    s.inventory[1] = None;
+    w.set(site.foot, "red_bed[facing=west,part=foot]");
+    w.set(site.head, "red_bed[facing=west,part=head]");
+    s.tick += 1;
+    c.observe(&s, &w);
+    let aim = c.tick(&s, &w, &stage).unwrap();
+    pick(&mut s, &w, aim);
+    s.tick += 3;
+    assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+    s.tick += 1;
+    assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+    assert_eq!((c.placed, c.uses, c.confirmed), (3, 3, 2));
+    assert!(!c.within_window(&s, start + 641));
+}
+
+#[test]
+fn late_replacement_requires_verified_stock_identity_and_a_safe_unchanged_site() {
+    for veto in ["removed", "stock", "late", "phase", "boss", "receipt", "hazard", "injured", "displaced"] {
+        let (mut c, mut s, mut w, stage) = late_replacement();
+        let site = c.site.unwrap();
+        s.tick = c.descent.unwrap() + 401;
+        s.entities[0].pos = site.head.center().add(Vec3::new(0., 2., 0.));
+        s.entities[1].pos = s.entities[0].pos.add(Vec3::new(1., 0., 0.));
+        match veto {
+            "removed" => w.set(site.head, "air"),
+            "stock" => s.inventory[1] = None,
+            "late" => s.tick += 80,
+            "phase" => s.dragon_phase = None,
+            "boss" => { s.entities[0].id += 8; s.entities[1].id += 8; }
+            "receipt" => c.placing.as_mut().unwrap().confirmed = Some(s.tick),
+            "hazard" => c.bed_hazard = Some(("area_effect_cloud", s.tick)),
+            "injured" => s.health = 8.,
+            _ => s.pos.x += 1.,
+        }
+        c.observe(&s, &w);
+        assert!(!c.tick(&s, &w, &stage).is_some_and(|v| v.use_click), "{veto}");
+        assert_eq!((c.uses, c.confirmed), (1, 1));
+    }
+}
