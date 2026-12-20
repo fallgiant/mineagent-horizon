@@ -1342,6 +1342,9 @@ impl Brain {
             && (self.nav.replans > 0
                 || if c.last.s("strategy") == Some("basalt_crossing") {
                     self.nav.moves.get(self.nav.index).is_some_and(|m| !c.sea.valid(s,w,m))
+                } else if c.last.s("strategy") == Some("leave_aquifer_lip") {
+                    self.nav.moves.iter().skip(self.nav.index).take(3)
+                        .any(|m| !mineral_exit::retain_aquifer(s,w,m))
                 } else if c.last.b("mineralExit") == Some(true) {
                     self.nav.moves.get(self.nav.index).is_some_and(|m| !mineral_exit::retain(s,w,m))
                 } else if c.last.b("duneReturn")==Some(true) {
@@ -1562,7 +1565,7 @@ impl Brain {
             if c.phase == "exploring"
                 && !matches!(
                     c.last.s("strategy"),
-                    Some("stone_stair" | "shaft_up" | "shaft_down" | "leave_canopy" | "leave_stone_stair" | "cut_return_step" | "cut_workshop" | "change_stair_origin" | "rejoin_lake_probe")
+                    Some("stone_stair" | "shaft_up" | "shaft_down" | "leave_canopy" | "leave_stone_stair" | "cut_return_step" | "leave_aquifer_lip" | "cut_workshop" | "change_stair_origin" | "rejoin_lake_probe")
                 )
                 // After repeated surveys from the same cell, let navigation
                 // reach a different stance before retrying the visible face.
@@ -3902,6 +3905,14 @@ impl Brain {
                 goal = Goal::Block(m.to);
                 return_step = Some(m);
                 strategy = "cut_return_step";
+            } else if seek_bank && fresh_scout && stage.s("goal")==Some("credits")
+                && stage.b("explore")!=Some(false) && self.extra.settings.max_fall>=1
+                && let Some(moves) = mineral_exit::aquifer_exit(s,w)
+                && let Some(last) = moves.last()
+            {
+                goal = Goal::Block(last.to);
+                surface_walk = Some(moves);
+                strategy = "leave_aquifer_lip";
             } else if recover_lake && exit.is_none() && origin.y >= 48 && !buried(w, origin)
                 && let Some(m) = upwards_step(s, w, c.heading, None)
             {
@@ -4554,10 +4565,10 @@ impl Brain {
             goal,
             NavSettings {
                 allow_break: allow_break && !gravel_lift && (!precision || stair || dune_return
-                    || strategy=="rejoin_gravel_gallery" && surface_walk.as_ref().is_some_and(|v|v.iter().any(|m|!m.breaks.is_empty())) || matches!(strategy, "leave_ridge_shelf" | "leave_wet_bank" | "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
+                    || strategy=="rejoin_gravel_gallery" && surface_walk.as_ref().is_some_and(|v|v.iter().any(|m|!m.breaks.is_empty())) || matches!(strategy, "leave_ridge_shelf" | "leave_wet_bank" | "leave_aquifer_lip" | "cut_workshop" | "deep_lake_probe" | "shaft_up" | "shaft_down")),
                 allow_place: dune_return || strategy == "shaft_up" || stage.b("allowPlace").unwrap_or(false)
                     && return_step.is_none() && !precision && !stair && !food_search,
-                allow_sprint: sprint && !gravel_lift && strategy!="leave_ridge_shelf" && (shortcut || !matches!(strategy, "leave_stone_stair" | "rejoin_gravel_gallery" | "revisit_iron" | "deep_lake_probe" | "rejoin_lake_probe" | "leave_bank_pocket")
+                allow_sprint: sprint && !gravel_lift && !matches!(strategy,"leave_ridge_shelf" | "leave_aquifer_lip") && (shortcut || !matches!(strategy, "leave_stone_stair" | "rejoin_gravel_gallery" | "revisit_iron" | "deep_lake_probe" | "rejoin_lake_probe" | "leave_bank_pocket")
                     && return_step.is_none() && !barren && !stair && !food_search && !bank_search && strategy != "recover_footing"),
                 no_break: protected,
                 allow_water: false,

@@ -127,10 +127,142 @@ pub(super) fn step(s: &Snapshot, w: &dyn BlockView, exit: Option<BlockPos>) -> O
         .min_by_key(|m| (m.breaks.len(), exit.map_or(0, |p| p.dist_sqr(m.to))))
 }
 
+// A water cap can forbid every cut above the current head. A previously
+// opened stair one step lower can still have a dry wall on its far side.
+// Require both upward moves before stepping down, so the plan gains height
+// rather than bouncing straight back to the blocked landing.
+pub(super) fn aquifer_exit(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
+    let f = s.feet();
+    if !ready(s)
+        || !s.on_ground
+        || f.y >= 48
+        || !return_path::safe(s, w, f)
+        || !w.block(f.up().up()).is_some_and(|b| stable(&b))
+        || !w.block(f.offset(0, 3, 0)).is_some_and(|b| b.is_water())
+    {
+        return None;
+    }
+    let cost = |b: &BlockInfo| {
+        equipped(s, b)
+            .then(|| inventory::best_break_ticks(s, b))
+            .flatten()
+    };
+    let mut ctx = PathContext::new(w, &cost);
+    ctx.allow_water = false;
+    ctx.allow_place = false;
+    ctx.allow_parkour = false;
+    ctx.allow_sprint = false;
+    let rise = |from, to| {
+        let mut moves = Vec::new();
+        ctx.neighbours(from, &mut moves);
+        moves.into_iter().find(|m| m.to == to && retain(s, w, m))
+    };
+    let mut best = None;
+    for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let low = f.offset(x, -1, z);
+        let Some(down) = return_path::dry_step(s, w, f, low, MoveKind::Descend) else {
+            continue;
+        };
+        if !retain_aquifer(s, w, &down) {
+            continue;
+        }
+        let mid = low.offset(x, 1, z);
+        let Some(first) = rise(low, mid) else {
+            continue;
+        };
+        for (dx, dz) in [(x, z), (-z, x), (z, -x)] {
+            let Some(last) = rise(mid, mid.offset(dx, 1, dz)) else {
+                continue;
+            };
+            let cuts = first.breaks.len() + last.breaks.len();
+            if cuts > 0 && best.as_ref().is_none_or(|(n, _)| cuts < *n) {
+                best = Some((cuts, vec![down.clone(), first.clone(), last]));
+            }
+        }
+    }
+    best.map(|(_, route)| route)
+}
+
+pub(super) fn retain_aquifer(s: &Snapshot, w: &dyn BlockView, m: &Move) -> bool {
+    if m.kind != MoveKind::Descend {
+        return retain(s, w, m);
+    }
+    ready(s)
+        && m.breaks.is_empty()
+        && m.place.is_none()
+        && m.from.dist_sqr(m.to) == 2
+        && m.to.y == m.from.y - 1
+        && return_path::dry_step(s, w, m.from, m.to, m.kind).is_some()
+        && return_path::dry_step(s, w, m.to, m.from, MoveKind::Ascend).is_some()
+        && !return_path::exposed(s, w, m.to)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sim::{GridWorld, Sim};
+    #[test]
+    fn water_cap_backs_down_only_for_a_proven_net_gain() {
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 23., 0.5));
+            sim.give(0, "diamond_pickaxe", 1);
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            let f = s.feet();
+            let w = &mut sim.world;
+            let at = |i, y, j| f.offset(i * x - j * z, y, i * z + j * x);
+            for h in 0..=1 {
+                w.set(at(0, h, 0), "air");
+            }
+            for h in -1..=1 {
+                w.set(at(1, h, 0), "air");
+            }
+            let cap = at(0, 2, 0);
+            w.set(cap, "andesite");
+            w.set(cap.up(), "water");
+            for i in [-1, 1] {
+                w.set(at(2, 0, i), "air");
+                w.set(at(0, 0, i), "coal_ore");
+            }
+            w.set(at(-1, 0, 0), "coal_ore");
+            assert!(super::super::upwards_step(&s, w, 0, None).is_none());
+            assert!(super::super::lateral_escape(&s, w).is_none());
+            let route = aquifer_exit(&s, w).unwrap();
+            assert_eq!(route.len(), 3);
+            assert_eq!(route[0].to, at(1, -1, 0));
+            assert!(route[0].breaks.is_empty());
+            assert_eq!(route[1].to, at(2, 0, 0));
+            assert_eq!(route[2].to, at(3, 1, 0));
+            for (q, id) in [
+                (at(1, -2, 0), "gravel"),
+                (cap.up(), "stone"),
+                (at(2, 0, 0), "chest"),
+                (at(3, 2, 0), "lava"),
+                (at(3, 3, 0), "gravel"),
+                (at(3, 0, 0), "air"),
+                (at(2, 2, 1), "water"),
+                (at(1, 0, 0), "stone"),
+            ] {
+                let mut bad = w.clone();
+                bad.set(q, id);
+                assert!(aquifer_exit(&s, &bad).is_none(), "{q:?} {id}");
+            }
+            let mut bad = w.clone();
+            bad.set(at(3, 2, 1), "water");
+            assert!(!retain_aquifer(&s, &bad, &route[2]));
+            for m in &route {
+                assert!(retain_aquifer(&s, w, m));
+                for &q in &m.breaks {
+                    assert!(q != cap && !route.iter().any(|step| step.to.down() == q));
+                    w.set(q, "air");
+                    assert!(retain_aquifer(&s, w, m));
+                }
+                s.pos = m.to.bottom_center();
+            }
+            assert_eq!(s.feet().y, f.y + 1);
+        }
+    }
+
     // O21, translated 5 x 5 x 5 window centred at the last landing.
     // The only supported next tread is the south one in this orientation.
     fn pocket(dx: i32, dz: i32, mineral: &str) -> (Snapshot, GridWorld, BlockPos) {
