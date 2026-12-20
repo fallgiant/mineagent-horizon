@@ -95,6 +95,95 @@ fn approach(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Step> {
     })
 }
 
+// A dead blaze can drift out over lava while the rod comes to rest
+// on the very last brick. Keep the player's route one row further in.
+// Hunt supplies a confirmed death and a fresh, local item only.
+pub(in crate::endgame) fn on_lava_rim(w: &dyn BlockView, drop: Vec3) -> bool {
+    let at = drop.block();
+    drop.is_finite()
+        && dry(w, at)
+        && masonry(w, at.down())
+        && [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .into_iter()
+            .any(|(x, z)| w.block(at.offset(x, -1, z)).is_some_and(|b| b.is_lava()))
+}
+
+pub(in crate::endgame) fn rim_pickup(s: &Snapshot, w: &dyn BlockView, drop: Vec3) -> Option<Step> {
+    if !on_lava_rim(w, drop)
+        || !s.integrated
+        || !s.in_world
+        || s.creative
+        || s.dead
+        || !s.on_ground
+        || s.hurt_time > 0
+        || s.damage_taken > 0.
+        || s.health <= 10.
+        || s.in_lava
+        || s.in_water
+        || s.on_fire
+        || s.vehicle.is_some()
+        || s.gliding
+        || s.dimension.trim_start_matches("minecraft:") != "the_nether"
+        || s.players
+            .iter()
+            .any(|(id, _)| id.is_empty() || !s.player_uuid.eq_ignore_ascii_case(id))
+        || s.entities.iter().any(|e| {
+            e.is_player
+                || e.short_kind() == "player"
+                || e.alive
+                    && (e.fuse_lit
+                        || e.targeting_me
+                        || e.hostile
+                            && (e.pos.distance_sqr(s.pos) < 100.
+                                || e.pos.distance_sqr(drop) < 100.))
+        })
+        || !s.inventory.iter().take(36).any(|it| {
+            it.as_ref()
+                .is_none_or(|i| i.short() == "blaze_rod" && i.count < 64)
+        })
+    {
+        return None;
+    }
+    let at = drop.block();
+    if drop.y - at.y as f64 > 0.15 {
+        return Some(observe());
+    }
+    let mut options = Vec::new();
+    for x in -1..=1 {
+        for z in -1..=1 {
+            let q = at.offset(x, 0, z);
+            let d = q.bottom_center().sub(drop);
+            if q != at
+                && d.x.abs() <= 1.22
+                && d.z.abs() <= 1.22
+                && dry(w, q)
+                && protected_deck(w, q)
+                && !piglin_exposure(s, q)
+                && w.block(q.down())
+                    .is_some_and(|b| b.full() && !b.unsafe_floor)
+                && !on_lava_rim(w, q.bottom_center())
+                && crate::combat::line_of_sight(
+                    w,
+                    q.bottom_center().add(Vec3::new(0., 0.65, 0.)),
+                    drop.add(Vec3::new(0., 0.1, 0.)),
+                )
+            {
+                options.push(q);
+            }
+        }
+    }
+    options.sort_by_key(|q| q.dist_sqr(s.feet()));
+    for q in options {
+        if q == s.feet() && (s.pos.x - drop.x).abs() < 1.3 && (s.pos.z - drop.z).abs() < 1.3 {
+            return Some(observe());
+        }
+        if let Some(step) = approach(s, w, q) {
+            return Some(step);
+        }
+    }
+    None
+}
+
 pub(in crate::endgame) fn top_pickup(s: &Snapshot, w: &dyn BlockView, drop: Vec3) -> Option<Step> {
     if !drop.is_finite()
         || !plinth(w, drop.block())
@@ -675,6 +764,72 @@ mod tests {
         assert_eq!(args.i("z"), Some(15));
         assert_eq!(args.b("allowBreak"), Some(false));
         assert_eq!(args.b("allowPlace"), Some(false));
+    }
+
+    #[test]
+    fn fresh_rod_on_last_brick_is_collected_from_one_row_inside_the_deck() {
+        for (dx, dz) in [(0, 1), (1, 0), (0, -1), (-1, 0)] {
+            let (mut s, mut w) = field();
+            s.entities.clear();
+            let at = s.feet().offset(dx * 16, 0, dz * 16);
+            for i in -5..=5 {
+                w.set(at.offset(i * dz, -1, i * dx), "nether_bricks");
+                w.set(at.offset(i * dz + dx, -1, i * dx + dz), "lava");
+            }
+            let drop = at.bottom_center().add(Vec3::new(
+                dx as f64 * 0.167 - dz as f64 * 0.405,
+                0.,
+                dz as f64 * 0.167 - dx as f64 * 0.405,
+            ));
+            assert!(nether_leg(&s, &w, at, false).is_none());
+            s.entities.push(EntityInfo {
+                id: 89,
+                kind: "item".into(),
+                pos: drop,
+                alive: true,
+                ..Default::default()
+            });
+            let mut h = Hunt {
+                kind: "blaze",
+                uuid: "41".into(),
+                dimension: s.dimension.clone(),
+                at: drop,
+                seen: s.tick - 21,
+                old_drops: vec![89],
+                stock: 0,
+                pickup_attempts: 0,
+                confirmed_death: true,
+            };
+            assert!(h.pickup(&s, &w).is_none());
+            h.old_drops.clear();
+            h.confirmed_death = false;
+            assert!(h.pickup(&s, &w).is_none());
+            h.confirmed_death = true;
+            let (tool, args) = h.pickup(&s, &w).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(args.b("allowBreak"), Some(false));
+            assert_eq!(args.b("allowPlace"), Some(false));
+            let q = BlockPos::new(
+                args.i("x").unwrap() as i32,
+                at.y,
+                args.i("z").unwrap() as i32,
+            );
+            assert_eq!((at.x - q.x) * dx + (at.z - q.z) * dz, 1);
+            s.pos = q.bottom_center();
+            assert_eq!(h.pickup(&s, &w).unwrap().0, "game.get_state");
+            s.entities.push(EntityInfo {
+                id: 20,
+                kind: "blaze".into(),
+                hostile: true,
+                alive: true,
+                pos: drop,
+                ..Default::default()
+            });
+            assert!(rim_pickup(&s, &w, drop).is_none());
+            s.entities.pop();
+            w.set(at.down(), "lava");
+            assert!(rim_pickup(&s, &w, drop).is_none());
+        }
     }
 
     #[test]

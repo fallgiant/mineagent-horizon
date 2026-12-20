@@ -1020,6 +1020,11 @@ impl Hunt {
             {
                 return fortress::ranged::top_pickup(s, w, item.pos);
             }
+            if self.kind == "blaze" && self.confirmed_death
+                && fortress::ranged::on_lava_rim(w, item.pos)
+            {
+                return fortress::ranged::rim_pickup(s, w, item.pos);
+            }
             return Some(if s.feet() == item.pos.block() {
                 observe()
             } else {
