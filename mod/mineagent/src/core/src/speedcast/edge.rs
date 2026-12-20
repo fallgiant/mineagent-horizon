@@ -603,8 +603,16 @@ struct Trace {
     clicks: Vec<Json>,
     pool: Vec<BlockPos>,
     opening_swings: u32,
+    opening_cut: Option<u64>,
+    opening_result: Option<&'static str>,
+    opening_result_tick: Option<u64>,
 }
 impl Trace {
+    fn opening_result(&mut self, tick: u64, result: &'static str) {
+        self.opening_result = Some(result);
+        self.opening_result_tick = Some(tick);
+    }
+
     fn click(&mut self, s: &Snapshot, w: &dyn BlockView, r: Rim, act: Act) {
         let mut record = act
             .describe()
@@ -662,6 +670,12 @@ impl Trace {
             record.set("unloadedSources", unknown);
         }
     }
+}
+
+fn cooled(r: Rim, w: &dyn BlockView) -> bool {
+    [(0, 0), (3, 0), (1, 1), (2, 1)]
+        .into_iter()
+        .all(|(x, z)| obs(w, r.p(x, 0, z)))
 }
 
 type Job = (BlockPos, Act);
@@ -884,6 +898,9 @@ impl Run {
             .with("job", self.jobs.get(self.i).map(|(_, act)| act.describe()))
             .with("selected", self.trace.selected.map(Act::describe))
             .with("openingSwings", self.trace.opening_swings)
+            .with("openingCutTick", self.trace.opening_cut)
+            .with("openingResult", self.trace.opening_result)
+            .with("openingResultTick", self.trace.opening_result_tick)
             .with("openingReturnTick", self.opening_return)
             .with("openingReadyTick", self.opening_ready)
             .with("openingGapTick", self.opening_gap)
@@ -1285,6 +1302,14 @@ impl Run {
                     // fluid propagation takes longer than a shovel swing.
                     return self.cut.is_some();
                 }
+                // A hand cut can take fifteen uninterrupted swings. Use
+                // the existing lava-settling interval to get into the direct
+                // stance instead of restarting that cut after a side miss.
+                if self.cut.is_none() && self.cut_material() == "dirt"
+                    && !plug_hand(s).is_some_and(|id| id.ends_with("_shovel"))
+                {
+                    return false;
+                }
                 // A visible side ray can leave the plug intact. Return
                 // to the prescribed dry cell before the 40-tick deadline,
                 // keeping the original cut timer and ownership checks.
@@ -1503,6 +1528,7 @@ impl Run {
                 if self.water != Some(src) {
                     return None;
                 }
+                self.trace.opening_result(s.tick, if supported { "donorsChanged" } else { "drainChanged" });
                 self.jobs.truncate(3);
                 self.jobs[2] = (p(2, 1, -1), Act::Scoop(src, true));
             }
@@ -1516,10 +1542,12 @@ impl Run {
                     && !(self.cut.is_some() && w.block(q).is_some_and(|b| b.is_air() || b.is_water()))
                     && !self.refill_intact(s, w)
                 {
+                    self.trace.opening_result(s.tick, "refillChanged");
                     self.jobs.truncate(3);
                     self.jobs[2] = (p(2,1,-1), Act::Scoop(p(2,0,0), true));
                 }
-            } else if self.cut.is_some() && self.opening_ready.is_some() && self.plug == "dirt" {
+            } else if self.cut.is_some_and(|start| s.tick.saturating_sub(start) < 40)
+                && self.opening_ready.is_some() && self.plug == "dirt" {
                 if air(w, q) && self.owned == Some(q) {
                     self.opening_gap = Some(s.tick);
                 } else if self.opening_gap.is_some_and(|tick| (1..=8).contains(&s.tick.saturating_sub(tick)))
@@ -1534,17 +1562,35 @@ impl Run {
                 }
             }
         }
-        // If the plug won't break or its replacement never wets both sides,
-        // reclaim our own source before abandoning the mould. Do not keep
-        // attacking indefinitely or start excavating a cobblestone plug.
-        if self.i == 2
-            && self
-                .cut
-                .is_some_and(|tick| s.tick.saturating_sub(tick) >= 40)
+        // Stop all attacks at forty ticks. A late break can still be
+        // followed by a block update and a five-tick water spread. Give
+        // that opening a short observation window, never another swing.
+        // Test actual wet footings before truncating the mould programme.
+        if self.i == 2 && matches!(self.jobs.get(2), Some((_, Act::Remove(_))))
+            && let Some(start) = self.cut
+            && s.tick.saturating_sub(start) >= 40
             && self.water == Some(p(2, 0, 0))
         {
-            self.jobs.truncate(3);
-            self.jobs[2] = (p(2, 1, -1), Act::Scoop(p(2, 0, 0), true));
+            let elapsed = s.tick.saturating_sub(start);
+            let plug = p(1,0,0);
+            let live = w.block(plug);
+            let wet = live.as_ref().is_some_and(|b| b.is_water());
+            let cleared = wet || live.as_ref().is_some_and(|b| b.is_air());
+            let pending = elapsed < 43 && self.owned == Some(plug)
+                && self.opening_ready.is_some()
+                && live.as_ref().is_some_and(|b| b.id == self.cut_material());
+            if elapsed <= 52 && wet && cooled(r,w) {
+                self.trace.opening_result(s.tick, "cooled");
+                self.owned = None;
+                self.advance(s);
+            } else if elapsed < 52 && (cleared || pending) {
+                self.trace.stage = "awaitOpeningUpdate";
+                return Some(pause());
+            } else {
+                self.trace.opening_result(s.tick, if cleared { "coolingTimeout" } else { "cutTimeout" });
+                self.jobs.truncate(3);
+                self.jobs[2] = (p(2, 1, -1), Act::Scoop(p(2, 0, 0), true));
+            }
         }
         self.trace.stage = "programEnd";
         let (mut stand, mut act) = *self.jobs.get(self.i)?;
@@ -1592,10 +1638,7 @@ impl Run {
         self.trace.stage = "footings";
         if self.i >= 4
             && !matches!(act, Act::Scoop(_, true))
-            && (self.plan.deep_drain && !obs(w, floor)
-                || ![(0, 0), (3, 0), (1, 1), (2, 1)]
-                    .into_iter()
-                    .all(|(x, z)| obs(w, p(x, 0, z))))
+            && (self.plan.deep_drain && !obs(w, floor) || !cooled(r,w))
         {
             return None;
         }
@@ -1699,11 +1742,8 @@ impl Run {
                         self.advance(s);
                         return Some(pause());
                     }
-                    if w.block(q).is_some_and(|b| b.is_water())
-                        && [(0, 0), (3, 0), (1, 1), (2, 1)]
-                            .into_iter()
-                            .all(|(x, z)| obs(w, p(x, 0, z)))
-                    {
+                    if w.block(q).is_some_and(|b| b.is_water()) && cooled(r,w) {
+                        self.trace.opening_result(s.tick, "cooled");
                         self.advance(s);
                     }
                     return Some(pause());
@@ -1748,6 +1788,7 @@ impl Run {
                         self.trace.stage = "settleOpening";
                         return Some(pause());
                     }
+                    self.trace.opening_cut.get_or_insert(s.tick);
                     self.trace.opening_swings += 1;
                 }
                 self.cut.get_or_insert(s.tick);
@@ -3449,6 +3490,95 @@ mod tests {
             let step = run.next(&s,&sim.world).unwrap();
             assert_ne!(step.0,"edge.break","{case}");
             assert!(!run.opening_recut,"{case}");
+        }
+    }
+
+    #[test]
+    fn hand_opening_uses_the_lava_wait_to_align_before_the_first_cut() {
+        for dir in DIR {
+            let (r, mut sim) = fixture(dir);
+            sim.inventory[4] = None;
+            sim.give(6, "stone_pickaxe", 1);
+            let mut run = launch(&sim);
+            let plug = r.p(1, 0, 0);
+            let src = r.p(2, 0, 0);
+            let direct = r.p(1, 1, -1);
+            sim.inventory[2] = None;
+            sim.give(3, "bucket", 2);
+            sim.selected = 1;
+            sim.world.set(plug, "dirt");
+            sim.world.set(src, "water");
+            sim.pos = r.p(2, 1, -1).bottom_center();
+            sim.tick = 20;
+            run.i = 2;
+            run.water = Some(src);
+            run.owned = Some(plug);
+            run.settle_opening(3);
+            let (tool, args) = run.next(&snapshot(&sim), &sim.world).unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(args.i("x"), Some(direct.x.into()));
+            assert_eq!(args.i("z"), Some(direct.z.into()));
+            for flag in ["allowWater", "allowParkour", "allowBreak", "allowPlace"] {
+                assert_eq!(args.b(flag), Some(false));
+            }
+            sim.pos = direct.bottom_center();
+            (sim.yaw, sim.pitch) = crate::geom::look_angles(snapshot(&sim).eye(), plug.center());
+            sim.tick = 30;
+            assert_eq!(run.next(&block_pick(&sim), &sim.world).unwrap().0, "game.get_state");
+            assert!(run.cut.is_none());
+            for tick in 34..49 {
+                sim.tick = tick;
+                let (tool, args) = run.next(&block_pick(&sim), &sim.world).unwrap();
+                assert_eq!(tool, "edge.break");
+                assert_eq!(args.s("expected"), Some("dirt"));
+            }
+            assert_eq!(run.trace.opening_cut, Some(34));
+            assert_eq!(run.trace.opening_swings, 15);
+            assert!(run.opening_return.is_none());
+        }
+    }
+
+    #[test]
+    fn late_opening_requires_water_and_all_four_footings_before_continuing() {
+        for dir in DIR {
+            for outcome in ["cooled", "incomplete", "dry", "intact", "changed"] {
+                let (r, mut sim, mut run) = opening_race(dir);
+                let q = r.p(1, 0, 0);
+                let start = run.cut.unwrap();
+                let count = run.jobs.len();
+                sim.tick = start + 40;
+                assert_eq!(run.next(&block_pick(&sim), &sim.world).unwrap().0, "game.get_state");
+                assert_eq!(run.trace.stage, "awaitOpeningUpdate");
+                for dt in 41..=52 {
+                    sim.tick = start + dt;
+                    if dt == 41 && outcome != "intact" {
+                        sim.world.set(q, if outcome == "changed" { "stone" } else { "air" });
+                    }
+                    if dt == 46 && outcome != "dry" {
+                        sim.world.set(q, "water[level=1]");
+                        sim.world.set(r.p(0, 0, 0), "obsidian");
+                    }
+                    if dt == 48 && outcome != "incomplete" {
+                        sim.world.set(r.p(1, 0, 1), "obsidian");
+                    }
+                    let (tool,_) = run.next(&snapshot(&sim), &sim.world).unwrap();
+                    assert_ne!(tool, "edge.break");
+                    if run.i == 3 || run.jobs.len() == 3 { break; }
+                    assert_eq!(tool, "game.get_state");
+                }
+                assert_eq!(run.trace.opening_swings, 1);
+                if outcome == "cooled" {
+                    assert_eq!(run.i, 3);
+                    assert_eq!(run.jobs.len(), count);
+                    assert_eq!(run.trace.opening_result, Some("cooled"));
+                    assert_eq!(run.trace.opening_result_tick, Some(start + 48));
+                } else {
+                    assert_eq!(run.i, 2, "{outcome}");
+                    assert_eq!(run.jobs.len(), 3);
+                    assert!(matches!(run.jobs[2].1, Act::Scoop(p,true) if p == r.p(2,0,0)));
+                    assert_ne!(run.trace.opening_result, Some("cooled"));
+                }
+            }
         }
     }
 
