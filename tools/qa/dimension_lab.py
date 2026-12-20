@@ -28,6 +28,9 @@ For a cold iron arrival with beds, tower clearance, conventional damage and
 optional later perches use --suite cycle --iron-kit --require-mixed --seconds 1500.
 Allow 2100 seconds in the outer wrapper. Only mixed_audit followed by a
 successful supplied_mixed_win verdict certifies this separate checkpoint.
+For 5x End tests put env MINEAGENT_QA_TPS=100 MINEAGENT_QA_INCIDENTS=/private/path
+after the wrapper's --. Trial seconds still bound both native game time and wall
+time. Effective TPS is measured from the observed client tick counter.
 All End kits require a clean initial save and persisted kill and credits on exit.
 Only the final verdict after
 restoration and client exit can pass. No retries or attachment to a running lab.
@@ -55,6 +58,7 @@ from field import check
 import end_arena
 import end_fallback
 import mq
+import qa_incidents
 from nether_field import rod_failure
 
 NETHER = "mineagent-lab-4"
@@ -361,6 +365,9 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle
     name, script, options = SUITES[suite]
     env = dict(HOME=str(Path.home()), XDG_RUNTIME_DIR=str(runtime), MQ_INSTANCE=name,
                PATH="/usr/bin", LANG="C.UTF-8")
+    rate = os.environ.get("MINEAGENT_QA_TPS") if name == END else None
+    if rate:
+        env["MINEAGENT_QA_TPS"] = rate
     args = [sys.executable, "-B", "-u", Path(__file__).resolve().with_name(script),
             "--epoch", epoch, "--seconds", str(seconds), *options]
     if minimal_kit:
@@ -413,6 +420,8 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle
         finally:
             stop(runner)
     guard(proc, name, epoch)
+    if rate:
+        verify_speed(rows, rate)
     check(rows and rows[0].get("arrivalBeds", 0) == arrival_beds, "Unexpected arrival bed count")
     check(rows and rows[0].get("minimalKit", False) is minimal_kit, "Unexpected minimal kit")
     check(("warmStart" in rows[0]) == warm_start, "Unexpected warm checkpoint")
@@ -428,6 +437,20 @@ def run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle
             return verify_cycle(rows, epoch)
         return verify_fallback(rows, epoch, metrics, mixed=require_mixed)
     return verify(rows, suite, epoch)
+
+
+def verify_speed(rows, rate):
+    check(rate in ("40", "60", "100", "200", "400", "1000") and rows
+          and rows[0].get("speed") == dict(rate=int(rate), multiplier=int(rate)//20),
+          "Missing End speed confirmation")
+    samples = [row for row in rows if row["event"] == "sample"]
+    check(len(samples) >= 2 and all(type(r.get("gameTick")) is int and r["gameTick"] >= 0
+                                    for r in samples)
+          and all(a["gameTick"] <= b["gameTick"] and a["seconds"] < b["seconds"]
+                  for a, b in zip(samples, samples[1:])), "Invalid End speed clock")
+    results = [r for r in rows if r["event"] == "result"]
+    check(len(results) == 1 and results[0].get("timing") ==
+          end_arena.timing(samples[0], samples[-1]), "Changed End timing receipt")
 
 
 def valid_duration(suite, seconds, mixed=False):
@@ -478,7 +501,10 @@ def run(version, cancelled, suite, seconds=90, stop_failed_cycle=False, iron_kit
                 check(not cancelled(), "Interrupted")
                 outcome = run_suite(proc, runtime, cancelled, suite, seconds, epoch, stop_failed_cycle, iron_kit, elevated, minimal_kit, arrival_beds, warm_start, require_fallback, require_mixed)
             finally:
-                shutdown(proc, name)
+                try:
+                    shutdown(proc, name)
+                finally:
+                    qa_incidents.retain(game)
             check(proc.returncode == 0 and not cancelled(), "Unclean shutdown or interrupted")
             if suite == "end":
                 audit = "arrival_audit" if arrival_beds else "minimal_audit" if minimal_kit else "end_audit"

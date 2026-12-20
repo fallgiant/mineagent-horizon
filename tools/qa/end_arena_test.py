@@ -95,6 +95,16 @@ class CycleSetup(unittest.TestCase):
                     prepared = arena.setup('session', True, iron, warm_start=True)
                     self.assertEqual(order, ['drain','warm'])
                     self.assertEqual(prepared, ({'inputSeq':36}, {'epoch':'session'}))
+                clock = {}
+                order.clear()
+                speed = dict(rate=100, multiplier=5)
+                with patch.object(arena, 'accelerate', side_effect=lambda native: order.append('speed') or speed), \
+                     patch.object(arena, 'damage_baseline', side_effect=lambda e: order.append('drain')), \
+                     patch.object(arena, 'warm_platform', side_effect=lambda e, scale: order.append(scale)):
+                    arena.setup('session', True, iron, warm_start=True, clock=clock)
+                    self.assertEqual(order, ['speed', 'drain', 5])
+                    self.assertEqual(clock, speed)
+                    self.assertEqual(arena.emit.call_args.kwargs['speed'], speed)
 
 
 class ServerEvidence(unittest.TestCase):
@@ -362,6 +372,20 @@ class Capture(unittest.TestCase):
             trace = arena.witness(stop)
         self.assertEqual([call.args[0] for call in stop.wait.call_args_list], [.025,.025,.025,.12,.025])
         self.assertEqual([r['hp'] for r in trace], [200,None,None,None,200])
+        self.assertEqual(arena.classify(trace, {'dragonCycle': {'confirmed': 1}}, 5, []),
+                         'observation_gap')
+
+    def test_accelerated_witness_includes_ipc_in_delay_and_keeps_gaps(self):
+        stop = Mock()
+        stop.is_set.side_effect = [False,False,True]
+        frames = [self.frame(t, 0) for t in (40,49)]
+        for f in frames:
+            f['player']['position'] = [76., 60., 1.]
+        with patch.object(arena, 'ctl', side_effect=frames), \
+             patch.object(arena.time, 'monotonic', side_effect=[0,.003,.010,.025]):
+            trace = arena.witness(stop, Mock(scale=5))
+        self.assertAlmostEqual(stop.wait.call_args_list[0].args[0], .002)
+        self.assertEqual(stop.wait.call_args_list[1].args[0], 0)
         self.assertEqual(arena.classify(trace, {'dragonCycle': {'confirmed': 1}}, 5, []),
                          'observation_gap')
 

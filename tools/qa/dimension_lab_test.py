@@ -365,6 +365,8 @@ class DimensionTests(unittest.TestCase):
 
         def spawn(args, env, stdout, **kw):
             self.assertEqual(env["MQ_INSTANCE"], name)
+            if name == lab.END and lab.os.environ.get("MINEAGENT_QA_TPS"):
+                self.assertEqual(env["MINEAGENT_QA_TPS"], lab.os.environ["MINEAGENT_QA_TPS"])
             self.assertEqual(env["XDG_RUNTIME_DIR"], str(paths[1]))
             self.assertEqual(args[4:8], ["--epoch", "session", "--seconds", "90"])
             self.assertEqual(args[3].name, dict({"blaze-waves":"blaze_waves.py", "fortress-stairs":"fortress_stairs.py"}, blaze="nether_field.py", barter="barter_lab.py",
@@ -752,6 +754,40 @@ class DimensionTests(unittest.TestCase):
             lab.verify(rows, "barter", "session")
         rows[2]["inventory"]["ender_eye"] = 1
         self.assertEqual(lab.verify(rows, "barter", "session"), "eye")
+
+    def test_end_acceleration_requires_measured_clock(self):
+        rows = evidence("end")
+        rows[0]["speed"] = dict(rate=100, multiplier=5)
+        rows.insert(1, dict(rows[1]))
+        for i,row in enumerate(r for r in rows if r["event"] == "sample"):
+            row.update(seconds=i, gameTick=101 + 98*i)
+        rows[-2]["timing"] = dict(gameTicks=i*98, gameSeconds=i*98/20, effectiveTPS=98)
+        with patch.dict(lab.os.environ, MINEAGENT_QA_TPS="100"), patch.object(lab, "saved_cycle", return_value={}):
+            self.assertTrue(self.simulate("end", events=rows)[-1]["passed"])
+            rows[-2]["timing"]["effectiveTPS"] = 100
+            with self.assertRaisesRegex(RuntimeError, "timing receipt"):
+                self.simulate("end", events=rows)
+            rows[1]["gameTick"] = 99999
+            with self.assertRaisesRegex(RuntimeError, "speed clock"):
+                self.simulate("end", events=rows)
+            del rows[0]["speed"]
+            with self.assertRaisesRegex(RuntimeError, "speed confirmation"):
+                self.simulate("end", events=rows)
+
+    def test_disposable_end_retention_after_shutdown_before_cleanup(self):
+        for code in (0, 1):
+            def retain(game):
+                self.assertTrue(game.is_dir())
+                self.assertTrue(lab.shutdown.called)
+            with patch.object(lab, "saved_cycle", return_value={}), \
+                 patch.object(lab.qa_incidents, "retain", side_effect=retain) as saved:
+                if code:
+                    with self.assertRaises(RuntimeError):
+                        self.simulate("end", code=code)
+                else:
+                    self.simulate("end")
+                saved.assert_called_once()
+                self.assertFalse(saved.call_args.args[0].exists())
 
     def test_failure_cleanup(self):
         for kwargs in (dict(code=1), dict(tail=b"{"), dict(cancel=True), dict(exit_code=1)):

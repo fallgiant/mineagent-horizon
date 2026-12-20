@@ -10,6 +10,9 @@ import json
 import math
 import time
 
+import mq
+from qa_speed import accelerate
+
 from field import INSTANCE, X, Y, Z, call, check, cmd, counts, ctl, expect, guard, server_items, until
 
 END = 'minecraft:the_end'
@@ -119,7 +122,8 @@ class OpportunityRecorder:
     status just before dispatch; observedByTick is a later status after both
     native replies. Neither promises exact tick alignment.
     """
-    def __init__(self, pool):
+    def __init__(self, pool, scale=1):
+        self.scale = scale
         self.pool = pool
         self.samples = []
         self.pending = None
@@ -182,7 +186,7 @@ class OpportunityRecorder:
                        aimedBlock=(status.get('target') or {}).get('pos'),observedBeds=beds)
             self.remaining[group] -= 1
             self.remaining_total -= 1
-            self.next_read = now + (.24 if phase==2 else .1)
+            self.next_read = now + (.24 if phase==2 else .1) / self.scale
             self.pending = (row,
                 self.pool.submit(call,'world.get_nearby_entities',radius=128,typeContains='ender_dragon',
                                  maxResults=8,timeout=.35),
@@ -206,7 +210,9 @@ def witness(stop, recorder=None):
     trace = []
     last_tracked = None
     previous = None
+    scale = recorder.scale if recorder is not None else 1
     while not stop.is_set():
+        started = time.monotonic()
         precompleted = recorder is not None and recorder.ready()
         status = ctl('status', timeout=5)
         check(status['dimension'] == END and not status['creative'], 'Invalid cycle observer state')
@@ -249,7 +255,9 @@ def witness(stop, recorder=None):
             last_tracked = row['tick']
         tracking_edge = (last_tracked is not None and row['tick'] - last_tracked <= 8
                          and (row['hp'] is None or math.hypot(x, z) >= 40))
-        stop.wait(.025 if phase in (3, *PERCH) or tracking_edge else .12)
+        delay = .025 if phase in (3, *PERCH) or tracking_edge else .12
+        # Include status IPC in accelerated sample budgets. Do not interpolate missing ticks.
+        stop.wait(max(0, delay / scale - (time.monotonic() - started)) if scale > 1 else delay)
     return trace
 
 
@@ -355,11 +363,11 @@ def verify_crystals(epoch, remaining):
 WARM_CHUNKS = 360
 
 
-def warm_platform(epoch):
+def warm_platform(epoch, scale=1):
     start = time.monotonic()
     seq = ctl('input-log')['last']
     samples = []
-    while time.monotonic() - start <= 45:
+    while time.monotonic() - start <= 45 / scale:
         st = ctl('status')
         check(st['dimension'] == END and not st['creative'] and st['render_distance'] == 10
               and st['server']['address'] == 'local'
@@ -378,7 +386,7 @@ def warm_platform(epoch):
             data = dict(inputSeq=seq, seconds=round(time.monotonic()-start, 3), samples=samples)
             verify_warm(data)
             return data
-        time.sleep(.15)
+        time.sleep(.15 / scale)
     raise RuntimeError('Timed out warming the End platform')
 
 
@@ -398,7 +406,7 @@ def verify_warm(data):
     return last
 
 
-def setup(epoch, cycle=False, iron_kit=False, elevated=False, minimal_kit=False, arrival_beds=0, warm_start=False, mixed=False):
+def setup(epoch, cycle=False, iron_kit=False, elevated=False, minimal_kit=False, arrival_beds=0, warm_start=False, mixed=False, clock=None):
     check(not mixed or cycle and iron_kit and not warm_start and not elevated, 'Wrong mixed kit')
     check(not warm_start or cycle, '--warm-start requires --bed-cycle')
     check_arrival(arrival_beds, minimal_kit)
@@ -459,17 +467,20 @@ def setup(epoch, cycle=False, iron_kit=False, elevated=False, minimal_kit=False,
     check(st['gamemode'] == 'survival' and not p['effects'] and p['health'] == 20
           and p['food'] == 20 and p['block_pos'] in ([100, 49, 0], [100, 50, 0]), p)
     expect((100, p['block_pos'][1]-1, 0), 'obsidian')
+    speed = accelerate(mq.call)
+    if speed and clock is not None:
+        clock.update(speed)
     # Both simulation and hurtlog are commands in Horizon's input trace.
     # Drain once before the first audited input sequence, including the
     # stationary warm-up in the damage interval.
     baseline = damage_baseline(epoch) if warm_start else None
-    warm = warm_platform(epoch) if warm_start else None
+    warm = warm_platform(epoch, **(dict(scale=speed["multiplier"]) if speed else {})) if warm_start else None
     stock = counts()
     if iron_kit:
         verify_iron_stock(stock)
     if minimal_kit:
         verify_minimal_stock(stock, arrival_beds)
-    emit('platform', epoch=epoch, bedCycle=cycle, player=p, inventory=stock, difficulty='normal',
+    emit('platform', **(dict(speed=speed) if speed else {}), epoch=epoch, bedCycle=cycle, player=p, inventory=stock, difficulty='normal',
          **({'mixedFight': True} if mixed else {}),
          **({'warmStart': warm} if warm_start else {}),
          **({'arrivalBeds': arrival_beds} if arrival_beds else {}),
@@ -754,7 +765,14 @@ def arrival_sample(metrics, elapsed, island, hp, stock, report):
             metrics[key] = report[key]
 
 
-def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False, arrival_beds=0, warm_seq=None):
+def timing(first, last):
+    ticks = last['gameTick'] - first['gameTick']
+    elapsed = last['seconds'] - first['seconds']
+    check(ticks > 0 and elapsed > 0, 'Missing measured End interval')
+    return dict(gameTicks=ticks, gameSeconds=ticks/20, effectiveTPS=round(ticks/elapsed, 2))
+
+
+def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False, arrival_beds=0, warm_seq=None, scale=1):
     check_arrival(arrival_beds, not cycle)
     check(not elevated or cycle, '--elevated-cycle requires --bed-cycle')
     check(stop_failed is None or cycle, '--stop-failed-cycle requires --bed-cycle')
@@ -766,6 +784,7 @@ def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False, arrival
     settling = None
     previous = counts()
     spent = 0
+    first_sample = None
     began = time.monotonic()
     start = call('agent.campaign_start', goal='credits', allowBreak=True,
                  allowPlace=True, seconds=seconds, autoRespawn=False, **(dict(suppliedBedCycle=True) if cycle or arrival_beds else {}),
@@ -849,7 +868,12 @@ def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False, arrival
         if gained:
             emit('inventory_gain', seconds=elapsed, items=gained)
         previous = stock
-        emit('sample', seconds=elapsed, pos=[x,y,z], hp=p['health'], screen=st['screen'],
+        sample = dict(seconds=elapsed)
+        if scale > 1:
+            sample['gameTick'] = status['ticks']
+            if first_sample is None:
+                first_sample = sample
+        emit('sample', **sample, pos=[x,y,z], hp=p['health'], screen=st['screen'],
              dimension=st['dimension'], floor=floor, island=island, arrows=stock.get('arrow', 0),
              phase=c.get('phase'), steps=c.get('steps'), last=c.get('lastResult'),
              crystals=crystals, dragon=boss, exitSeen=exit_seen,
@@ -867,7 +891,7 @@ def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False, arrival
             if settling is None:
                 settling = elapsed + 1.5
             if elapsed < settling:
-                time.sleep(.1)
+                time.sleep(.1 / scale)
                 continue
         if early or not c['active'] or st['screen'] in ('win', 'dead') or elapsed >= seconds:
             success = bool(st['screen'] == 'win' and st['dimension'] == END and c.get('complete')
@@ -877,12 +901,14 @@ def score(epoch, seconds, cycle=False, stop_failed=None, elevated=False, arrival
                 success = False
                 failure = dict(cycleFailure=stop_failed.reason, stoppedEarly=early,
                                terminalAt=stop_failed.terminal_at)
+            if scale > 1 and first_sample is not sample:
+                failure['timing'] = timing(first_sample, sample)
             emit('result', ok=success, **failure, **(dict(arrival=arrival) if arrival_beds else {}),
                  initialInputSeq=first_input, inputSeq=inputs, eventSeq=events, seconds=elapsed, campaign=c, island=island,
                  crystalSightings=seen, clearedCaps=sorted(cleared), dragonHpRange=[min(hp),max(hp)] if hp else None,
                  exitSeen=exit_seen, nav=call('baritone.get_status'))
             return success
-        time.sleep(.65)
+        time.sleep(.65 / scale)
 
 
 def main():
@@ -927,19 +953,22 @@ def main():
     won = False
     started = False
     try:
-        prepared = setup(epoch, args.bed_cycle, args.iron_kit, args.elevated_cycle, args.minimal_kit, args.arrival_beds, args.warm_start, **(dict(mixed=True) if args.mixed_fight else {}))
+        clock = {}
+        prepared = setup(epoch, args.bed_cycle, args.iron_kit, args.elevated_cycle, args.minimal_kit, args.arrival_beds, args.warm_start, clock=clock, **(dict(mixed=True) if args.mixed_fight else {}))
         if args.warm_start:
             warm, baseline = prepared
             handoff = dict(warm_seq=warm['inputSeq'])
         else:
             baseline = damage_baseline(epoch)
             handoff = {}
+        if clock:
+            handoff['scale'] = clock['multiplier']
         started = True
         if not args.bed_cycle:
-            return score(epoch, args.seconds, **(dict(arrival_beds=args.arrival_beds) if args.arrival_beds else {}))
+            return score(epoch, args.seconds, **handoff, **(dict(arrival_beds=args.arrival_beds) if args.arrival_beds else {}))
         stop = threading.Event()
         with ThreadPoolExecutor(max_workers=3) as pool:
-            recorder = OpportunityRecorder(pool)
+            recorder = OpportunityRecorder(pool, clock.get("multiplier", 1))
             observer = pool.submit(witness, stop, recorder)
             try:
                 if args.stop_failed_cycle:
