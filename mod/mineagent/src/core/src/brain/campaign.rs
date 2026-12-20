@@ -4331,10 +4331,11 @@ impl Brain {
                 .or_else(|| {
                     // First give a fresh stair landing priority. On a stall,
                     // only revisit an old landing en route to a verified cut.
-                    if diamond_scout && (c.stationary_surveys == 1
+                    if (diamond_scout || ids.contains(&"iron_ore")) && ((1..=2).contains(&c.stationary_surveys)
                         || c.stationary_surveys > 1 && c.stationary_surveys.is_multiple_of(16))
                     {
-                        return_path::shelf_branch(s,w,&c.ore_surveys,&c.shelf_attempts)
+                        return_path::shelf_branch(if diamond_scout { Mineral::Diamond } else { Mineral::Iron },
+                            s,w,&c.ore_surveys,&c.shelf_attempts)
                     } else { None }
                 })
         {
@@ -11564,9 +11565,14 @@ mod tests {
             for (cell, id) in [(f.up().up(), "stone"), (at(1,1,0), "water"), (at(2,0,0), "gravel")] {
                 let mut blocked = w.clone();
                 blocked.set(cell, id);
-                assert!(return_path::shelf_branch(&s, &blocked, &history, &[]).is_none());
+                assert!(return_path::shelf_branch(Mineral::Diamond, &s, &blocked, &history, &[]).is_none());
             }
-            assert!(return_path::shelf_branch(&s, &w, &history, &c.shelf_attempts).is_none());
+            assert!(return_path::shelf_branch(Mineral::Diamond, &s, &w, &history, &c.shelf_attempts).is_none());
+            let mut starter = s.clone();
+            starter.inventory.fill(None);
+            starter.inventory[0] = Some(Item::new("stone_pickaxe", 1));
+            assert!(return_path::shelf_branch(Mineral::Iron, &starter, &w, &history, &[]).is_some());
+            assert!(return_path::shelf_branch(Mineral::Diamond, &starter, &w, &history, &[]).is_none());
             let mut supports = vec![f.down()];
             for m in path {
                 assert_eq!(m.from, s.feet());

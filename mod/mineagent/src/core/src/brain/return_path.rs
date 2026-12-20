@@ -656,6 +656,7 @@ pub(super) fn branch_ascent(s: &Snapshot, w: &dyn BlockView, recent: &[BlockPos]
 // part of a pinned route to a *new* branch. Never send navigation back
 // up just to rediscover the same blocked bottom.
 pub(super) fn shelf_branch(
+    mineral: crate::brain::prospect::shelf::Mineral,
     s: &Snapshot, w: &dyn BlockView, recent: &[BlockPos], avoid: &[BlockPos],
 ) -> Option<Vec<Move>> {
     use crate::brain::prospect::shelf;
@@ -681,7 +682,7 @@ pub(super) fn shelf_branch(
             .map(|q| BlockPos::new(q.x, at.y, q.z)).collect();
         let mut arrival = s.clone();
         arrival.pos = at.bottom_center();
-        let branch = shelf::route(&arrival, w, recent, &blocked, shelf::Mineral::Diamond)?;
+        let branch = shelf::route(&arrival, w, recent, &blocked, mineral)?;
         let end = branch.last()?;
         (end.kind == MoveKind::Descend && !end.breaks.is_empty()
             && end.to.y > s.feet().y).then_some(branch)
