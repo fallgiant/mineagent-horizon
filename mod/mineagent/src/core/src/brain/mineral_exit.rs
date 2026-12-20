@@ -204,7 +204,7 @@ mod tests {
     #[test]
     fn water_cap_backs_down_only_for_a_proven_net_gain() {
         for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 23., 0.5));
+            let mut sim = Sim::new(GridWorld::flat(), crate::geom::Vec3::new(0.5, 23., 0.5));
             sim.give(0, "diamond_pickaxe", 1);
             let mut s = sim.snapshot();
             s.integrated = true;
