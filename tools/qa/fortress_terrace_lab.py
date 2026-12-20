@@ -9,6 +9,7 @@ approach, width, shell and kit are supplied. Also try --mirror or --case tunnel.
 Only a native credits goal is handed over, without a route, targets or edits.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -20,6 +21,7 @@ if __name__ == "__main__":
     os.environ["MQ_INSTANCE"] = "mineagent-lab-2"
 
 from fortress_patrol_lab import KIT, POLICY
+from field_lab import NAME, lab
 from nether_arrival_lab import Arrival, NETHER, OVER, Y, audit, check, emit, field, mq, session
 from qa_speed import accelerate
 from stair_escape_lab import run
@@ -115,9 +117,12 @@ def verify(case, sign, rows, final):
     for row in rows:
         x, h, z = local(row, sign)
         dt = row["tick"]-prev["tick"]
-        check(0 <= dt <= 25 and math.dist(row["pos"], prev["pos"]) <= .95+.5*dt
+        game_dt = row["gameTick"]-prev["gameTick"]
+        check(0 <= dt <= 25 and 0 <= game_dt <= 25,
+              ("Sampling gap", prev["tick"], row["tick"], prev["gameTick"], row["gameTick"]))
+        check(math.dist(row["pos"], prev["pos"]) <= .95+.5*game_dt
               and LEFT <= x <= RIGHT and abs(z) <= HALF and -8 <= h <= 1,
-              "Discontinuous or out-of-bounds movement")
+              ("Discontinuous or out-of-bounds movement", prev["pos"], row["pos"], game_dt))
         check(row["health"] == 20 and row["air"] == 300 and not row["combat"],
               "Damage, suffocation or combat")
         if row["kind"] == "fortress" and row["action"] == "baritone.goto":
@@ -142,6 +147,7 @@ def verify(case, sign, rows, final):
           "Missing native fortress survey, excavation or lower landing")
     check(len(treads) >= 4, ("Insufficient observed treads", sorted(treads)))
     return dict(case=case, mirror=sign < 0, lane=lane, blocksRemoved=len(missing),
+                maxTickGap=max(max(b[k]-a[k] for k in ("tick", "gameTick")) for a,b in zip(rows, rows[1:])),
                 observedTreads=sorted(treads), ticks=ticks, firstCutOrderTick=cut, end=rows[-1]["pos"])
 
 
@@ -168,17 +174,28 @@ class Terrace(Arrival):
         hint = mq.call("agent.progression", **dict(GOAL, goal="dragon", pinnedGather=True, creditsRun=True))
         check(hint["next"]["kind"] == "fortress", ("Unexpected opening goal", hint["next"]))
 
-    def snapshot(self, active):
-        host = self.guard(NETHER)
+    def snapshot(self, active, pool):
+        # At 100 TPS four consecutive horizon-ctl processes could span
+        # 29 ticks. Overlap passive reads only. Native calls stay serial.
+        check(not self.cancelled() and lab.owns_control(self.proc, NAME), "Lost disposable client")
+        state = pool.submit(mq.ctl, "state")
+        info = pool.submit(mq.ctl, "status")
+        bridge = mq.call("mineagent.bridge_status")
         game = mq.call("game.get_state", entities=False)
         status = mq.call("agent.campaign_status")
+        host, server = state.result(), info.result()["server"]
+        check(host["world"] == "FleetLab" and server["address"] == "local"
+              and server["players"] == [server["name"]] == [bridge["player"]] == ["CourseQA2"]
+              and bridge["instance"] == game["instance"] == NAME and bridge["epoch"] == self.epoch
+              and bridge["inWorld"] and host["dimension"] == server["dimension"] == NETHER,
+              "Unexpected world, dimension, player or bridge")
         check(game["dimension"] == NETHER and game["inWorld"] and not game["dead"]
               and host["gamemode"] == "survival" and not game["creative"] and not host["paused"]
               and not host["player"]["effects"] and status["active"] is active
               and (not active or not status["creativeSeen"] and status["respawns"] == 0),
               "Lost solo survival run")
         last = status.get("lastResult") or {}
-        return dict(tick=host["ticks"], pos=game["position"], ground=game["onGround"],
+        return dict(tick=host["ticks"], gameTick=game["tick"], pos=game["position"], ground=game["onGround"],
                     health=game["health"], air=game["air"], combat=game["combat"] != "idle",
                     kind=(last.get("next") or {}).get("kind"), phase=status.get("phase"),
                     action=last.get("action"), strategy=last.get("strategy"))
@@ -186,25 +203,35 @@ class Terrace(Arrival):
     def execute(self, case):
         self.prepare(case)
         speed = accelerate(mq.call) or dict(rate=20, multiplier=1)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            return self.measure(case, speed, pool)
+
+    def measure(self, case, speed, pool):
         cursors = {k: mq.ctl(k)["last"] for k in ("input-log", "events")}
         transitions = []
         self.playing = True
-        rows = [self.snapshot(False)]
+        rows = [self.snapshot(False, pool)]
         emit("fixture", case=case, mirror=self.sign < 0, policy=GOAL, speed=speed, kit=KIT, **rows[0])
         start = time.monotonic()
         check(mq.call("agent.campaign_start", **GOAL)["active"], "Campaign refused")
         while time.monotonic()-start < GOAL["seconds"]:
-            row = self.snapshot(True)
+            # Each worker owns its stream's cursor. Join both before
+            # accepting a sample or issuing any further campaign action.
+            pages = [{key: value} for key, value in cursors.items()]
+            reads = [pool.submit(audit, page, transitions, itinerary=()) for page in pages]
+            row = self.snapshot(True, pool)
+            for page, read in zip(pages, reads):
+                read.result()
+                cursors.update(page)
             rows.append(row)
             emit("sample", **row)
-            audit(cursors, transitions, itinerary=())
             if reached(row, case, self.sign):
                 break
             check(row["tick"]-rows[0]["tick"] < GOAL["seconds"]*20, "Game-time budget exhausted")
             time.sleep(.04/speed["multiplier"])
         elapsed = time.monotonic()-start
         check(not mq.call("agent.campaign_cancel")["active"], "Campaign remained active")
-        self.snapshot(False)
+        self.snapshot(False, pool)
         final = terrain(self.sign)
         audit(cursors, transitions, itinerary=())
         proof = verify(case, self.sign, rows, final)

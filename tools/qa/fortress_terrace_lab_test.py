@@ -8,7 +8,7 @@ import fortress_terrace_lab as t
 
 def trace(case="terrace", sign=1, lane=1):
     def row(i, x, h, z, cutting):
-        return dict(tick=100+i*14, pos=[sign*x+.5, t.Y+h, z+.5], ground=True, health=20, air=300,
+        return dict(tick=100+i*14, gameTick=90+i*14, pos=[sign*x+.5, t.Y+h, z+.5], ground=True, health=20, air=300,
                     combat=False, phase="endgame", kind="fortress", action="baritone.goto",
                     strategy="nether_egress" if cutting else None)
     rows = [row(i, x, 0, 0 if i == 0 else lane, False)
@@ -117,6 +117,44 @@ class Replay(unittest.TestCase):
             sleep.assert_called_with(.008)
             command.assert_not_called()
             cleanup.assert_called_once_with()
+
+    def test_real_sampling_gaps_are_still_rejected_on_either_clock(self):
+        for case, gap in (("terrace",29), ("tunnel",27)):
+            for clock in ("tick","gameTick"):
+                rows, final = trace(case)
+                for r in rows[3:]:
+                    r[clock] += gap-14
+                with self.subTest(case=case, clock=clock), self.assertRaisesRegex(RuntimeError,"Sampling gap"):
+                    t.verify(case,1,rows,final)
+
+    def test_concurrent_telemetry_keeps_session_guards_and_position_clock(self):
+        with patch("nether_field.INSTANCE",t.NAME):
+            trial = t.Terrace(None, "epoch", lambda: False, 1)
+        for fault in ("ok", "instance", "epoch", "health", "player", "world", "dimension", "gamemode"):
+            host = dict(world="FleetLab", dimension=t.NETHER, gamemode="survival", paused=False,
+                        player={"effects":[]}, ticks=501)
+            server = dict(address="local", name="CourseQA2", players=["CourseQA2"], dimension=t.NETHER)
+            bridge = dict(instance=t.NAME, epoch="epoch", inWorld=True, player="CourseQA2")
+            game = dict(instance=t.NAME, inWorld=True, dimension=t.NETHER, creative=False, dead=False,
+                        position=[0,t.Y,0], health=20, air=300, combat="idle", tick=505, onGround=True)
+            status = dict(active=True, creativeSeen=False, respawns=0)
+            if fault in ("instance","epoch","player"):
+                bridge[fault]="wrong"
+            elif fault in ("world","dimension","gamemode"):
+                host[fault]="wrong"
+            elif fault=="health":
+                game["dead"]=True
+            def ctl(name):
+                return {"state":host,"status":{"server":server}}[name]
+            with self.subTest(fault=fault), patch.object(t.lab,"owns_control",return_value=True), \
+                    patch.object(t.mq,"ctl",side_effect=ctl), \
+                    patch.object(t.mq,"call",side_effect=[bridge,game,status]), t.ThreadPoolExecutor(4) as pool:
+                if fault=="ok":
+                    row = trial.snapshot(True,pool)
+                    self.assertEqual((row["tick"],row["gameTick"]),(501,505))
+                else:
+                    with self.assertRaises(RuntimeError):
+                        trial.snapshot(True,pool)
 
     def test_interventions_are_rejected(self):
         for stream, event in [("events",{"event":"user-input"}), ("events",{"event":"teleport"}),
