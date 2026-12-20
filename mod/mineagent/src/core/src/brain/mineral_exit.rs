@@ -307,6 +307,171 @@ pub(super) fn bypass(
     None
 }
 
+// Water can touch the side of an intact head block. A straight pillar would
+// release it; a short sideways cut can reach a dry column within the wall.
+// Require a way off above the cap, including the *second* rising cut.
+const DIRECTIONS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+
+fn column_solid(b: &BlockInfo) -> bool {
+    stable(b)
+        || b.full()
+            && b.standable()
+            && !b.falls
+            && !b.avoid_break
+            && b.fluid == Fluid::None
+            && inventory::is_throwaway(&b.id)
+}
+fn dry_cut(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p).is_some_and(|b| {
+        b.is_air()
+            || equipped(s, &b)
+                && inventory::route_break_ticks(s, &b).is_some_and(|ticks| ticks < 60.)
+    }) && [
+        p.up(),
+        p.offset(1, 0, 0),
+        p.offset(-1, 0, 0),
+        p.offset(0, 0, 1),
+        p.offset(0, 0, -1),
+    ]
+    .into_iter()
+    .all(|q| w.block(q).is_some_and(|b| b.is_air() || column_solid(&b)))
+}
+
+fn way_off(s: &Snapshot, w: &dyn BlockView, top: BlockPos) -> bool {
+    let rise = |p: BlockPos, q: BlockPos| {
+        w.block(q.down()).is_some_and(|b| stable(&b))
+            && [p.up().up(), q, q.up()]
+                .into_iter()
+                .all(|b| dry_cut(s, w, b))
+            && !return_path::exposed(s, w, q)
+    };
+    DIRECTIONS.into_iter().any(|(x, z)| {
+        let mid = top.offset(x, 1, z);
+        rise(top, mid)
+            && DIRECTIONS
+                .into_iter()
+                .any(|(a, b)| (a, b) != (-x, -z) && rise(mid, mid.offset(a, 1, b)))
+    })
+}
+
+pub(super) fn retain_lift(s: &Snapshot, w: &dyn BlockView, moves: &[Move], index: usize) -> bool {
+    let side = usize::from(moves.first().is_some_and(|m| m.kind == MoveKind::Traverse));
+    let column = &moves[side..];
+    let Some(first) = column.first() else {
+        return false;
+    };
+    let base = first.from;
+    let remaining = column.len().saturating_sub(index.saturating_sub(side));
+    if !ready(s)
+        || column.len() > 3
+        || !w.block(base.down()).is_some_and(|b| column_solid(&b))
+        || !s.inventory.iter().take(36).flatten().any(|it| {
+            it.count > 0
+                && it.short().ends_with("_pickaxe")
+                && it
+                    .durability_left()
+                    .is_some_and(|n| n >= 8 + remaining as u32)
+        })
+        || inventory::throwaway_count(s) < (remaining + 1) as u32
+        || side == 1 && (moves[0].to != base || index == 0 && !retain_aquifer(s, w, &moves[0]))
+        || !way_off(s, w, column.last().unwrap().to)
+    {
+        return false;
+    }
+    column.iter().enumerate().all(|(i, m)| {
+        let q = base.offset(0, i as i32, 0);
+        let head = q.up().up();
+        let done = side + i < index;
+        m.kind == MoveKind::Pillar
+            && m.from == q
+            && m.to == q.up()
+            && m.place == Some(q)
+            && !m.sprint
+            && m.breaks.iter().all(|&p| p == head)
+            && w.block(q).is_some_and(|b| {
+                if done {
+                    column_solid(&b) && inventory::is_throwaway(&b.id)
+                } else {
+                    b.is_air()
+                        || column_solid(&b)
+                            && (inventory::is_throwaway(&b.id)
+                                || moves
+                                    .iter()
+                                    .take(side + i)
+                                    .any(|step| step.breaks.contains(&q)))
+                }
+            })
+            && (done
+                || dry_cut(s, w, head)
+                    && w.block(head)
+                        .is_some_and(|b| b.is_air() || m.breaks.contains(&head))
+                    && !return_path::exposed(s, w, m.to))
+    })
+}
+
+pub(super) fn lift(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>> {
+    use crate::path::cost;
+    let f = s.feet();
+    if f.y >= 48
+        || !ready(s)
+        || !s.on_ground
+        || !return_path::safe(s, w, f)
+        || inventory::throwaway_count(s) < 4
+        || !(-1..=1).any(|x| {
+            (-1..=1)
+                .any(|z| (1..=3).any(|y| w.block(f.offset(x, y, z)).is_some_and(|b| b.is_water())))
+        })
+    {
+        return None;
+    }
+    let cost = |b: &BlockInfo| {
+        equipped(s, b)
+            .then(|| inventory::route_break_ticks(s, b))
+            .flatten()
+    };
+    let mut ctx = PathContext::new(w, &cost);
+    ctx.allow_parkour = false;
+    ctx.allow_sprint = false;
+    ctx.allow_place = false;
+    ctx.allow_water = false;
+    ctx.max_fall = 0;
+    let mut options = vec![];
+    ctx.neighbours(f, &mut options);
+    for side in std::iter::once(None).chain(
+        options
+            .into_iter()
+            .filter(|m| m.kind == MoveKind::Traverse && retain_aquifer(s, w, m))
+            .map(Some),
+    ) {
+        let base = side.as_ref().map_or(f, |m| m.to);
+        let mut moves: Vec<Move> = side.into_iter().collect();
+        for height in 1..=3 {
+            let top = base.offset(0, height, 0);
+            let head = top.up();
+            if !dry_cut(s, w, head) || return_path::exposed(s, w, top) {
+                break;
+            }
+            let cut = ctx.clear_cost(head);
+            if cut >= 60. {
+                break;
+            }
+            moves.push(Move {
+                from: top.down(),
+                to: top,
+                kind: MoveKind::Pillar,
+                cost: cut + cost::PLACE_ONE_BLOCK + cost::jump_one_block(),
+                breaks: if cut > 0. { vec![head] } else { vec![] },
+                place: Some(top.down()),
+                sprint: false,
+            });
+            if retain_lift(s, w, &moves, 0) {
+                return Some(moves);
+            }
+        }
+    }
+    None
+}
+
 // A flooded last rise invalidates an initial step down even if the first
 // three moves are still safe. Once on the lower tread, continue to check
 // the remaining dry corridor and both exits, never an alternate cut.
@@ -405,7 +570,7 @@ mod tests {
         "dddddGddd dddddGddg dddddddgg dddddddgg dddddddgg dddgggggg dddgggggg dddgggggg ddddddddd",
     ];
 
-    fn capped(layers: [&str; 7], base: i32, dx: i32, dz: i32) -> Sim {
+    fn capped<const N: usize>(layers: [&str; N], base: i32, dx: i32, dz: i32) -> Sim {
         let mut w = GridWorld::flat();
         w.ground = -64;
         for (h, slice) in layers.iter().enumerate() {
@@ -423,6 +588,9 @@ mod tests {
                         b'L' => "deepslate_lapis_ore",
                         b'G' => "deepslate_gold_ore",
                         b'l' => "glow_lichen[waterlogged=true]",
+                        b'a' => "andesite",
+                        b'C' => "coal_ore",
+                        b'r' => "granite",
                         _ => unreachable!(),
                     };
                     w.set(
@@ -436,6 +604,103 @@ mod tests {
         sim.give(2, "diamond_pickaxe", 1);
         sim.selected = 2;
         sim
+    }
+
+    // Next G7 position, after two successful turns. The side-fed water
+    // touches the cap at head height, with a dry rising lane above it.
+    const SIDE_CAP: [&str; 10] = [
+        "##iiiiiiii ###iiiiiii ####~~~~~~ ..###iiii~ ..#####i#~ ..#####.## ..#####..# ..#####.#~ ..######~~",
+        "#iiiiiiiii ##iiiiiiii ###i~~~~~~ .###iiiii~ .####ii.i~ .#####..#~ ..#####..# ..#######~ ..##~###~~",
+        "#iiiiiiiii #iiiiiiiii ##i~~~~~~~ .##~iiii~~ .##~#i..i~ .##~##..i~ .########~ .########~ .###~~##~~",
+        "#iiiiiiiii #iiiiiiii~ ##i~~~~~~~ ###~~iii~~ .##~#i..i~ .##~##iii~ .##~##~~~~ .#I~~~~~~~ .#I~~~~~~~",
+        "#iiiiiiiii #iiiiiiii~ ##~~~~~~~~ ##~~~iii~~ ###~#iiii~ ###~##~~i~ ###~#~~~l~ ###~~~~~~~ .##~~~~~~~",
+        "#iiiiiiiii ##iiiiiii~ ##~~~~~~~~ ##~~~iii~~ ##~~#iiii~ ##~~I####~ ##~~I####~ ##~~~###~~ ###~~~#~~~",
+        "##iiiiiiii ##iiiiiii~ ##~~~~~~~~ ##~~~iii~~ ##~~#####~ ##~~#####~ ##~~#####~ ##~~~###~~ ##~~~~#~~~",
+        "###iiiiii# ####iiiii~ #~~~~~~~~~ #~~~~###~~ #~~~#####~ #~~~#####~ ##~~#####~ ##~~~###~~ ##~~~~~~~~",
+        "########## #########~ ##~~~~~~~~ #~~~~###~~ #~~~#####~ #~~~#####~ #~~~#####~ #~~~~###~~ #~~~~~~~~~",
+        "########## #########~ ##~~~~~~~~ ~~~~~###~~ #~~~#####~ #~~~#####~ #~~~#####~ #l~~~###~~ #l~~~~~~~~",
+    ];
+
+    #[test]
+    fn mineral_exit_side_cap_rejects_lost_footing_stock_and_flooded_exit() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let mut sim = capped(SIDE_CAP, 27, dx, dz);
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            let w = &sim.world;
+            let f = s.feet();
+            assert!(lift(&s, w).is_none());
+            s.inventory[0] = Some(crate::snapshot::Item::new("cobblestone", 32));
+            let moves = lift(&s, w).expect("dry column one block away from the sealed inlet");
+            let base = f.offset(-dx, 0, -dz);
+            assert_eq!(moves[0].to, base);
+            assert_eq!(moves.last().unwrap().to, base.up().up());
+            assert!(moves.iter().all(|m| !m.breaks.contains(&f.up().up())));
+            for (p, id) in [
+                (base.down(), "air"),
+                (base.up().up(), "gravel"),
+                (base.offset(0, 4, 0), "water"),
+                (f.offset(0, 3, 0), "lava"),
+            ] {
+                let mut bad = w.clone();
+                bad.set(p, id);
+                assert!(!retain_lift(&s, &bad, &moves, 0), "{p:?} {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn mineral_exit_side_cap_campaign_executes_only_with_placement_permission() {
+        use super::super::{Brain, Json};
+        for place in [false, true] {
+            let mut sim = capped(SIDE_CAP, 27, 1, 0);
+            sim.give(0, "cobblestone", 32);
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            let f = s.feet();
+            let stage = Json::obj()
+                .with("goal", "credits")
+                .with("freshWorld", true)
+                .with("allowBreak", true)
+                .with("allowPlace", place);
+            let mut b = Brain::new("qa", "session".into());
+            let result = b.call("agent.campaign_start", &stage, &s, &sim.world);
+            assert_eq!(result.b("active"), Some(true));
+            let mut c = b.campaign.take().unwrap();
+            c.last_survey = Some(f);
+            c.last = Json::obj();
+            let hint = Json::obj()
+                .with("kind", "scout")
+                .with("lookFor", vec!["obsidian", "lava"])
+                .with("nearbyMatches", 0);
+            b.scout(&mut c, &s, &sim.world, &stage, &hint);
+            if !place {
+                assert_ne!(c.last.b("aquiferLift"), Some(true));
+                continue;
+            }
+            assert_eq!(c.last.b("aquiferLift"), Some(true), "{}", c.last);
+            let end = b.nav.moves.last().unwrap().to;
+            b.campaign = Some(c);
+            for _ in 0..480 {
+                let mut now = sim.snapshot();
+                now.integrated = true;
+                let controls = b.tick(&now, &sim.world);
+                sim.apply(&controls);
+                if b.nav_task.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(
+                sim.snapshot().feet(),
+                end,
+                "{:?} {}",
+                sim.pos,
+                b.nav.status()
+            );
+            assert!(sim.world.block(f.up().up()).unwrap().standable());
+            assert!(sim.world.block(f.offset(0, 2, 1)).unwrap().is_water());
+            assert!(super::super::upwards_step(&sim.snapshot(), &sim.world, 0, None).is_some());
+        }
     }
 
     #[test]

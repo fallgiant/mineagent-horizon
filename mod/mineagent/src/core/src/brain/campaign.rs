@@ -1360,6 +1360,8 @@ impl Brain {
             && (self.nav.replans > 0
                 || if c.last.s("strategy") == Some("basalt_crossing") {
                     self.nav.moves.get(self.nav.index).is_some_and(|m| !c.sea.valid(s,w,m))
+                } else if c.last.s("strategy")==Some("shaft_up") && c.last.b("aquiferLift")==Some(true) {
+                    !mineral_exit::retain_lift(s,w,&self.nav.moves,self.nav.index)
                 } else if c.last.s("strategy") == Some("leave_aquifer_lip") {
                     !mineral_exit::retain_route(s,w,&self.nav.moves,self.nav.index,self.extra.settings.max_fall>=1)
                 } else if c.last.b("mineralExit") == Some(true) {
@@ -3514,6 +3516,7 @@ impl Brain {
         let mut tree_walk = None;
         let mut blind_descent = false;
         let mut return_step = None;
+        if c.last.get("aquiferLift").is_some() { c.last.set("aquiferLift",false); }
         if c.last.get("gravelStair").is_some() { c.last.set("gravelStair",Json::Null); }
         let diamond_scout = ids.contains(&"diamond_ore") || ids.contains(&"deepslate_diamond_ore");
         let fresh_scout = allow_break && stage.b("freshWorld") == Some(true)
@@ -4038,6 +4041,15 @@ impl Brain {
                 goal = Goal::Block(last.to);
                 surface_walk = Some(moves);
                 strategy = "leave_aquifer_lip";
+            } else if fresh_scout && seek_bank && origin.y<48 && stage.s("goal")==Some("credits")
+                && stage.b("allowPlace")!=Some(false) && stage.b("explore")!=Some(false)
+                && c.stationary_surveys % 8 == 1
+                && let Some(moves)=mineral_exit::lift(s,w)
+            {
+                c.last.set("aquiferLift",true);
+                goal=Goal::Block(moves.last().unwrap().to);
+                surface_walk=Some(moves);
+                strategy="shaft_up";
             } else if recover_lake && ids.as_slice()==["water"] && stage.s("goal")==Some("credits")
                 && exit.is_none() && origin.y>=92 && !buried(w,origin)
                 && s.integrated && !s.creative && s.health>=14. && s.food>=12
