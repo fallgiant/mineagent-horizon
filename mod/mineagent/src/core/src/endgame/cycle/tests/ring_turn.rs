@@ -25,6 +25,10 @@ fn turn(x: i32, z: i32, side: i32) -> (Cycle, Snapshot, GridWorld, Json, Site) {
         head: center.offset(2 * x - 3 * u, 1, 2 * z - 3 * v),
         facing: facing(-u, -v),
     };
+    // The fixture has end stone on the eastern lip. Both the old bed
+    // receipt and the open destination require clear head space.
+    w.set(old.head, "air");
+    w.set(next.head, "air");
     for p in [
         old.foot,
         old.head.offset(-4 * u, 0, -4 * v),
