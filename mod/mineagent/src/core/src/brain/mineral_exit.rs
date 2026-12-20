@@ -183,7 +183,141 @@ pub(super) fn aquifer_exit(s: &Snapshot, w: &dyn BlockView) -> Option<Vec<Move>>
     best.map(|(_, route)| route)
 }
 
+// A flooded cave can cap an entire straight gallery. Only after the
+// ordinary return cuts fail, look for a level dogleg ending in TWO rises.
+// Never plan a descent, bank on an unseen exit, or reuse a cut as support.
+pub(super) fn bypass(s: &Snapshot, world: &dyn BlockView) -> Option<Vec<Move>> {
+    use std::{
+        cell::RefCell,
+        collections::{HashMap, HashSet, VecDeque},
+    };
+    let start = s.feet();
+    if !ready(s)
+        || !s.on_ground
+        || start.y >= 48
+        || !return_path::safe(s, world, start)
+        || !(2..=5).any(|h| {
+            world
+                .block(start.offset(0, h, 0))
+                .is_some_and(|b| b.is_water())
+        })
+    {
+        return None;
+    }
+    let wear = s
+        .inventory
+        .iter()
+        .take(36)
+        .flatten()
+        .filter(|i| i.short().ends_with("_pickaxe") && i.count > 0)
+        .filter_map(|i| i.durability_left())
+        .max()?;
+    if wear < 16 {
+        return None;
+    }
+    struct Local<'a>(
+        &'a dyn BlockView,
+        RefCell<HashMap<BlockPos, Option<BlockInfo>>>,
+    );
+    impl BlockView for Local<'_> {
+        fn block(&self, p: BlockPos) -> Option<BlockInfo> {
+            if let Some(b) = self.1.borrow().get(&p) {
+                return b.clone();
+            }
+            if self.1.borrow().len() >= 1800 {
+                return None;
+            }
+            let b = self.0.block(p);
+            self.1.borrow_mut().insert(p, b.clone());
+            b
+        }
+    }
+    let w = &Local(world, RefCell::default());
+    let cost = |b: &BlockInfo| {
+        equipped(s, b)
+            .then(|| inventory::best_break_ticks(s, b))
+            .flatten()
+    };
+    let mut ctx = PathContext::new(w, &cost);
+    ctx.allow_place = false;
+    ctx.allow_water = false;
+    ctx.allow_sprint = false;
+    ctx.allow_parkour = false;
+    ctx.max_fall = 0;
+    let mut seen = HashSet::from([start]);
+    let mut queue = VecDeque::from([(start, Vec::<Move>::new())]);
+    let mut moves = vec![];
+    let mut next = vec![];
+    for _ in 0..128 {
+        let (p, route) = queue.pop_front()?;
+        ctx.neighbours(p, &mut moves);
+        for m in moves.drain(..) {
+            if m.kind == MoveKind::Traverse
+                && route.len() < 12
+                && !seen.contains(&m.to)
+                && retain_aquifer(s, w, &m)
+            {
+                seen.insert(m.to);
+                let mut leg = route.clone();
+                let to = m.to;
+                leg.push(m);
+                queue.push_back((to, leg));
+            } else if m.kind == MoveKind::Ascend && !route.is_empty() && retain(s, w, &m) {
+                ctx.neighbours(m.to, &mut next);
+                for last in next.drain(..).filter(|q| retain(s, w, q)) {
+                    let mut proof = route.clone();
+                    proof.extend([m.clone(), last]);
+                    if proof.iter().map(|m| m.breaks.len()).sum::<usize>() + 6 > wear as usize
+                        || proof.iter().any(|step| {
+                            proof.iter().any(|cut| cut.breaks.contains(&step.to.down()))
+                        })
+                    {
+                        continue;
+                    }
+                    return Some(proof);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn retain_aquifer(s: &Snapshot, w: &dyn BlockView, m: &Move) -> bool {
+    if m.kind == MoveKind::Traverse {
+        return ready(s)
+            && m.from.y < 48
+            && m.from.y == m.to.y
+            && m.from.dist_sqr(m.to) == 1
+            && m.place.is_none()
+            && !m.sprint
+            && [m.from.down(), m.to.down()]
+                .into_iter()
+                .all(|p| w.block(p).is_some_and(|b| stable(&b)))
+            && !return_path::exposed(s, w, m.to)
+            && m.breaks.iter().all(|&q| q == m.to || q == m.to.up())
+            && [m.to, m.to.up()].into_iter().all(|q| {
+                w.block(q)
+                    .is_some_and(|b| b.is_air() || m.breaks.contains(&q) && equipped(s, &b))
+                    && [
+                        q.up(),
+                        q.offset(1, 0, 0),
+                        q.offset(-1, 0, 0),
+                        q.offset(0, 0, 1),
+                        q.offset(0, 0, -1),
+                    ]
+                    .into_iter()
+                    .all(|p| {
+                        w.block(p).is_some_and(|b| {
+                            b.is_air()
+                                || stable(&b)
+                                || matches!(b.id.as_str(), "dripstone_block" | "copper_ore")
+                                    && b.full()
+                                    && !b.falls
+                                    && b.fluid == Fluid::None
+                        })
+                    })
+            });
+    }
     if m.kind != MoveKind::Descend {
         return retain(s, w, m);
     }
@@ -201,6 +335,46 @@ pub(super) fn retain_aquifer(s: &Snapshot, w: &dyn BlockView, m: &Move) -> bool 
 mod tests {
     use super::*;
     use crate::sim::{GridWorld, Sim};
+    #[test]
+    fn flooded_gallery_returns_around_two_bends_without_opening_the_ceiling() {
+        // A spent handle supply beneath a dripstone lake. The straight lanes
+        // terminate under water. The dry diorite band turns twice before it
+        // offers enough headroom for two consecutive steps.
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let mut sim = Sim::new(GridWorld::flat(), crate::geom::Vec3::new(0.5, 30., 0.5));
+            sim.give(0, "iron_pickaxe", 1);
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            let w = &mut sim.world;
+            let at = |x: i32, y, z: i32| s.feet().offset(x * dx - z * dz, y, z * dx + x * dz);
+            for x in -2..=6 {
+                for z in -2..=7 {
+                    if !(x == 0 && z == 0
+                        || z == 1 && (0..=4).contains(&x)
+                        || x == 4 && (1..=5).contains(&z))
+                        && z < 6
+                    {
+                        w.set(at(x, 0, z), "copper_ore");
+                    }
+                    if z < 5 {
+                        w.set(at(x, 3, z), "water");
+                    }
+                }
+            }
+            w.set(at(0, 0, 0), "air");
+            w.set(at(0, 1, 0), "air");
+            w.set(at(-1, 1, 1), "dripstone_block");
+            let moves = bypass(&s, w).expect("dry rising lane beyond the water cap");
+            assert_eq!(moves.len(), 11);
+            assert_eq!(moves.last().unwrap().to.y, s.feet().y + 2);
+            assert!(moves.iter().all(|m| retain_aquifer(&s, w, m)
+                && m.breaks.iter().all(|&p| w.block(p).unwrap().id == "stone")));
+            w.set(at(2, 2, 1), "water");
+            assert!(!retain_aquifer(&s, w, &moves[2]));
+            assert!(bypass(&s, w).is_none());
+        }
+    }
+
     #[test]
     fn water_cap_backs_down_only_for_a_proven_net_gain() {
         for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {

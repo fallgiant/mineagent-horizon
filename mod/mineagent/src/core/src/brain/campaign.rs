@@ -4005,6 +4005,16 @@ impl Brain {
                 goal = Goal::Block(m.to);
                 return_step = Some(m);
                 strategy = "cut_return_step";
+            } else if fresh_scout && next.b("returnForHandles")==Some(true)
+                && ids.iter().any(|id|id.ends_with("_log"))
+                && stage.s("goal")==Some("credits") && stage.b("explore")!=Some(false)
+                && c.stationary_surveys % 8 == 1
+                && let Some(moves)=mineral_exit::bypass(s,w)
+                && let Some(last)=moves.last()
+            {
+                goal = Goal::Block(last.to);
+                surface_walk = Some(moves);
+                strategy = "leave_aquifer_lip";
             } else if seek_bank && fresh_scout && stage.s("goal")==Some("credits")
                 && stage.b("explore")!=Some(false) && self.extra.settings.max_fall>=1
                 && let Some(moves) = mineral_exit::aquifer_exit(s,w)
