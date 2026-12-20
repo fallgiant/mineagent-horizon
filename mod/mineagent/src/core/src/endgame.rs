@@ -3925,6 +3925,9 @@ impl Endgame {
         self.room_search += 1;
         if self.sight_corridor && self.roof_edge.is_none() && Self::room_cue(w, f) == Some(1) {
             self.gallery.mark(f);
+            if let Some(step) = self.fresh_wing_before_repeat(s, w) {
+                return Some(step);
+            }
         }
         if let Some(step) = self.doors.next(s, w) {
             self.sight_corridor = true;

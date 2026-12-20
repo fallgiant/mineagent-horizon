@@ -605,6 +605,48 @@ impl Doors {
 }
 
 impl Endgame {
+    // A long detour can outlast the ordinary door cooldown. Before
+    // approaching a completed round trip again, spend one path query
+    // on a witnessed alternative on this side of the closed door.
+    pub(super) fn fresh_wing_before_repeat(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        let f = s.feet();
+        if self.room_branches.is_empty() || self.doors.attempt.is_some()
+            || self.doors.crossing.is_some() || s.screen_open || s.menu.is_some()
+            || s.using_item || s.eye_in_water || self.gallery.retries(s) != 0
+            || s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                && e.pos.distance_sqr(s.pos) < 49.)
+        {
+            return None;
+        }
+        let &(door, exit, _) = self.doors.passages.iter().rev().find(|&&(p, first, returned)| {
+            returned.and_then(|t| s.tick.checked_sub(t)).is_some_and(|dt| (1200..6000).contains(&dt))
+                && p.y == f.y && p.dist_sqr(f) <= 64
+                && (first.x-p.x)*(f.x-p.x) + (first.z-p.z)*(f.z-p.z) < 0
+                && w.block(p).is_some_and(|b| b.id == "iron_door")
+                && w.state_string(p).is_some_and(|v| property(&v,"open") == Some("false"))
+                && stronghold_visible(s,w,p.up())
+        })?;
+        let same_side = |q: BlockPos| {
+            (exit.x-door.x)*(q.x-door.x) + (exit.z-door.z)*(q.z-door.z) < 0
+        };
+        let (i, &q) = self.room_branches.iter().enumerate().filter(|&(_, &q)| {
+            same_side(q) && (16..=144).contains(&f.dist_sqr(q))
+                && Self::room_cue(w,q) == Some(1)
+                && !self.gallery.known(w,q) && !self.gallery.walked_near(w,q)
+                && !self.visited.iter().any(|&v| gallery::nearby(w,v,q))
+        }).min_by_key(|(_, q)| f.dist_sqr(**q))?;
+        let (tool, args) = checked_leg(s,w,q,false,|route| {
+            route.moves.len() <= 14 && !gallery::runs_into_pack(s,w,route)
+                && route.moves.iter().all(|m| same_side(m.to) && gallery::steady_tread(w,m.to)
+                    && !s.entities.iter().any(|e| e.alive && (e.hostile || e.targeting_me || e.fuse_lit)
+                        && e.pos.distance_sqr(m.to.center()) < 49.))
+        })?;
+        self.room_branches.remove(i);
+        self.visit(f);
+        self.visit(q);
+        Some((tool, args.with("galleryFreshWing", true)))
+    }
+
     // A stone button's pulse barely covers the three-block walk from
     // clicking distance. Start on the first observed open tick, without
     // another campaign planning round or pausing to recenter in the door.
@@ -1090,6 +1132,55 @@ mod tests {
         policy.doors.crossing=Some((p,exit,s.tick));
         w.set(exit.down(),"lava");
         assert!(policy.door_crossing(&s,&w).is_none());
+    }
+
+    #[test]
+    fn old_iron_round_trip_yields_to_a_checked_same_side_wing() {
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
+            let (mut s, mut w, old) = corridor("iron");
+            w.set(old,"air");
+            w.set(old.up(),"air");
+            s.tick = 1800;
+            let f = s.feet();
+            let p = f.offset(2*dx,0,2*dz);
+            let exit = p.offset(dx,0,dz);
+            let near = p.offset(-dx,0,-dz);
+            let wing = f.offset(-6*dz,0,6*dx);
+            for i in 0..=6 {
+                w.set(f.offset(-i*dz,-1,i*dx),"stone_bricks");
+                w.set(f.offset(i*dx,-1,i*dz),"stone_bricks");
+            }
+            for (q,half) in [(p,"lower"),(p.up(),"upper")] {
+                w.set(q,&format!("iron_door[facing={},half={half},hinge=left,open=false,powered=false]",face(dx,dz)));
+            }
+            let mut policy = Endgame{sight_corridor:true,..Default::default()};
+            policy.room_branches.push(f.offset(6*dx,0,6*dz));
+            policy.doors.crossed(p,exit,100);
+            policy.room_branches.push(wing);
+            assert!(policy.fresh_wing_before_repeat(&s,&w).is_none());
+            policy.doors.crossed(p,near,400);
+            w.set(wing.down(),"lava");
+            assert!(policy.fresh_wing_before_repeat(&s,&w).is_none());
+            w.set(wing.down(),"stone_bricks");
+            s.pos = exit.bottom_center();
+            assert!(policy.fresh_wing_before_repeat(&s,&w).is_none());
+            s.pos = f.bottom_center();
+            s.tick = 6500;
+            assert!(policy.fresh_wing_before_repeat(&s,&w).is_none());
+            s.tick = 1800;
+            assert_eq!(policy.room_branches.len(),2);
+            let (tool,args) = policy.sight_room(&s,&w,false).unwrap();
+            assert_eq!(tool,"baritone.goto");
+            assert_eq!(args.b("galleryFreshWing"),Some(true));
+            assert_eq!(args.i("x"),Some(wing.x as i64));
+            assert_eq!(args.i("z"),Some(wing.z as i64));
+            assert_eq!(args.b("allowPlace"),Some(false));
+            assert_eq!(args.b("allowBreak"),Some(false));
+            assert_eq!(policy.room_branches.len(),1);
+            assert!(policy.fresh_wing_before_repeat(&s,&w).is_none());
+            policy.room_branches.push(wing);
+            assert!(policy.fresh_wing_before_repeat(&s,&w).is_none());
+        }
     }
 
     #[test]
