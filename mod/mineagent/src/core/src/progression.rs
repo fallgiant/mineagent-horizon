@@ -4474,7 +4474,7 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
         && s.inventory.len() >= 36
         && s.inventory.iter().take(36).all(Option::is_some)
         && !(solo_miner && stage == "food" && args.b("creditsRun") == Some(true)
-            && args.b("allowPlace") == Some(true) && meal_replaces_input(s, &next))
+            && survey.can_cast && meal_replaces_input(s, &next))
     {
         let output = next.get("verify").and_then(Json::as_array).and_then(|a| a.first());
         if !output.is_some_and(|check| check.s("item").is_some_and(|id| {

@@ -3552,7 +3552,8 @@ pub(crate) mod tests {
         assert!(!can_accept(&before, &Item::new("cooked_chicken", 1)));
         let args = Json::obj().with("goal", "dragon").with("creditsRun", true)
             .with("freshWorld", true).with("pinnedGather", true).with("allowBreak", true)
-            .with("allowPlace", true).with("discardSurplus", false);
+            // The credits launcher omits allowPlace. Its default permits the private furnace.
+            .with("discardSurplus", true);
         let events = crate::agent::EventStore::new("qa".into());
         let plan = |s: &Snapshot, a: &Json| crate::progression::plan(s, &b.sim.world, &events, a);
         for flag in ["allowBreak", "allowPlace", "freshWorld", "creditsRun"] {
