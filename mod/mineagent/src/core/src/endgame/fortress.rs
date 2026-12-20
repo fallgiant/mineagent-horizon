@@ -15,6 +15,9 @@ pub(super) struct Coverage {
     last: Option<BlockPos>,
     pending: Option<(BlockPos, BlockPos, u64)>,
     probe_tick: Option<u64>,
+    retraced: u8,
+    next_pocket: u64,
+    pocket_phase: usize,
     deck_retry: u64,
     shelf_wait: Option<(BlockPos, u64, u8)>,
     shelf_turns: std::collections::VecDeque<(BlockPos, u64)>,
@@ -41,6 +44,13 @@ impl Coverage {
         if !dry(w, here) {
             return;
         }
+        // Reaching another *different* cell of a well-travelled shelf
+        // is not progress. Count actual five-block walks, never polls.
+        self.retraced = if self.last.is_some_and(|from| self.covered(from, here)) {
+            self.retraced.saturating_add(1)
+        } else {
+            0
+        };
         self.last = Some(here);
         if self.samples.iter().rev().any(|p| p.dist_sqr(here) < 9) {
             return;

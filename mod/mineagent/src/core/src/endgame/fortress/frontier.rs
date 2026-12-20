@@ -6,7 +6,7 @@ use std::cell::Cell;
 
 const READ_LIMIT: usize = 16_384;
 
-struct Probe<'a>(&'a dyn BlockView, Cell<usize>);
+pub(super) struct Probe<'a>(pub(super) &'a dyn BlockView, pub(super) Cell<usize>);
 impl BlockView for Probe<'_> {
     fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
         let n = self.1.get();
@@ -27,7 +27,7 @@ impl BlockView for Probe<'_> {
 // Require the whole route, even though checked_leg issues at most
 // eighteen moves. A descent needs head clearance on the reverse jump.
 // Never rely on a diagonal with an open corner over a pit.
-fn route(s: &Snapshot, w: &dyn BlockView, to: BlockPos) -> Option<(BlockPos, Step)> {
+pub(super) fn route(s: &Snapshot, w: &dyn BlockView, to: BlockPos) -> Option<(BlockPos, Step)> {
     if !open_turn(s, w, to) || piglin_exposure(s, to) || exposed(s, to) {
         return None;
     }

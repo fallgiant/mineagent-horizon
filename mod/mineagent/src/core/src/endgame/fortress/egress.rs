@@ -1,5 +1,6 @@
 //! Escape a dead-end Nether ledge by cutting a short, reversible stair
-//! to a confirmed upper shelf. Never commit a blind heading into rock.
+//! or level passage to confirmed land. Never commit a blind heading into rock.
+mod pocket;
 use super::*;
 use crate::path::{Move, MoveKind, PathContext};
 use std::collections::{BTreeSet, VecDeque};
@@ -125,6 +126,7 @@ fn valid(s: &Snapshot, w: &dyn BlockView, path: &[BlockPos]) -> bool {
     for (i, &p) in path.iter().enumerate() {
         if !natural(w, p)
             || !margin(w, p)
+            || near_piglin(s, p, false)
             || s.entities.iter().any(|e| {
                 e.alive
                     && e.short_kind() != "item"
@@ -243,12 +245,12 @@ impl Egress {
         {
             return None;
         }
-        let lower = path[path.len() - 4];
+        let lower = (path[0].y < end.y).then_some(path[path.len() - 4]);
         self.active = None;
         self.issued = None;
         self.checked = None;
         self.last_scan = Some((p, s.tick));
-        Some(lower)
+        lower
     }
     pub(in crate::endgame) fn pending(&self) -> bool {
         self.active.is_some()

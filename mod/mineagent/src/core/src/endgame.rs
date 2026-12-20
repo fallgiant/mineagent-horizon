@@ -3297,7 +3297,11 @@ impl Endgame {
         if kind == "blaze" {
             let stale = leg.as_ref().is_none_or(|(p, _)| self.stale_frontier(feet, *p)
                 || self.nether_coverage.covered(feet, *p));
-            leg = self.nether_coverage.escape(s, w, stale, self.nether_bearing).or(leg);
+            if let Some(fresh) = self.nether_coverage.escape(s, w, stale, self.nether_bearing) {
+                leg = Some(fresh);
+            } else if stale && let Some(step) = self.spent_pocket(s, w) {
+                return Some(step);
+            }
         }
         // A terminal shelf can still see a long dry route back along its
         // own bridge, particularly after restarting without visit history.
