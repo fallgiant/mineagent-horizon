@@ -601,6 +601,38 @@ impl Cycle {
         self.failures += 1;
     }
 
+    // The first ground bed commits the player to one corner. During
+    // the scan, do not use the larger placement sphere as evidence that
+    // the same part will still be reachable after the receipt and aim.
+    // For a high, descending pass preserve the wider opening whenever
+    // some part of the jaw can actually enter range in the next 4-8 ticks.
+    fn stranded_opening(&self, s: &Snapshot, site: Site) -> bool {
+        if self.placed != 0 || self.uses != 0 || !site.corner() { return false; }
+        let Some((h,n)) = parts(s) else { return true; };
+        let center = site.head.center();
+        match s.dragon_phase {
+            // A stationary packet can straddle the landing transition.
+            // No measured closing motion means no reason to commit early.
+            Some(3) if h.vel.length() < 0.01 && n.vel.length() < 0.01
+                && self.descent.is_some_and(|t| s.tick.saturating_sub(t) >= 200) =>
+                !opportunity(s,site,false),
+            Some(6) => ![h,n].into_iter().any(|e| {
+                [1.,4.,5.].into_iter().all(|t| e.pos.add(e.vel.scale(t)).distance(center)<=4.2)
+            }),
+            Some(3) if h.pos.y > center.y + 4.2 && n.pos.y > center.y + 4.2 =>
+                ![h,n].into_iter().any(|e| {
+                    if !e.width.is_finite() { return false; }
+                    let side = (e.width * 0.5 - 0.05).clamp(0.,1.45);
+                    (4..=8).any(|t| {
+                        let d = center.sub(e.pos.add(e.vel.scale(t as f64)));
+                        let inset = Vec3::new(d.x.clamp(-side,side),0.,d.z.clamp(-side,side));
+                        d.sub(inset).length() <= 4.2
+                    })
+                }),
+            _ => false,
+        }
+    }
+
     fn scan_misses(&self, s: &Snapshot, site: Site) -> bool {
         if !site.corner() { return false; }
         let Some(now) = Scan::read(s) else { return false; };
@@ -610,10 +642,8 @@ impl Cycle {
         ).min_by_key(|v| v.tick) else { return false; };
         let cross = prev.axis.x * now.axis.z - prev.axis.z * now.axis.x;
         let turn = cross.atan2(prev.axis.dot(now.axis)) / (now.tick - prev.tick) as f64;
-        // On a replacement even a slower turn can carry a jaw already at
-        // the edge of reach out of range during placement confirmation.
-        let minimum = if self.confirmed > 0 { 0.025 } else { 0.10 };
-        if !(minimum..=0.55).contains(&turn.abs()) { return false; }
+        // A slow turn can strand the first bed as well as a replacement.
+        if !(0.025..=0.55).contains(&turn.abs()) { return false; }
         let Some((h,n)) = parts(s) else { return false; };
         // Placement, receipt, three settled ticks and the use input.
         // Keep the same part in range through the first possible click.
@@ -1331,7 +1361,7 @@ impl Cycle {
 
     // During a scan the jaw turns towards us. The following growl has
     // fixed facing for 41 ticks. Once per window, use its first few ticks
-    // for a two-step turn around the pillar if the spent lane cannot hit.
+    // for a checked turn around the pillar if the current lane cannot hit.
     fn growl_turn(&self, s: &Snapshot, w: &dyn BlockView, old: Site) -> Option<(Site, Step)> {
         // A water recovery can consume the opening of the growl. Allow at
         // most six ticks of delay after verified drainage, never a fresh
@@ -1355,15 +1385,23 @@ impl Cycle {
 
     fn adjacent_corner(&self, s: &Snapshot, w: &dyn BlockView, old: Site, lift: bool) -> Option<(Site, Step)> {
         let center = old.pillar();
-        // A bystander approaching along a radius can veto both neighboring
-        // cap directions while the far side remains clear. Reserve the
-        // longer crossing for LandingApproach, never the short growl.
+        // A scan can settle on the far side of the pillar. Preserve
+        // adjacent lanes first. Cross all four tiles only for a still
+        // unused opening, with time to walk, align and verify placement.
+        let cross = !lift && self.placed == 0 && self.uses == 0 && self.turns == 0
+            && self.placing.is_none() && self.bed_hazard.is_none() && !self.lift_requested
+            && self.growl_since.is_some_and(|at| s.tick.checked_sub(at).is_some_and(|age| (1..=4).contains(&age)))
+            && s.dragon_phase == Some(7) && !self.window_ended && s.health >= 17.
+            && self.within_window(s, s.tick.saturating_add(36))
+            && hazard(s, s.pos, 36.).is_none() && old.clear(w)
+            && parts(s).is_some_and(|(h,n)| self.first_perch.is_some_and(|(_,id)| id == h.id)
+                && h.health == n.health && h.vel.length() < 0.01 && n.vel.length() < 0.01);
         let mut directions = [(1,0,"east"),(-1,0,"west"),(0,1,"south"),(0,-1,"north")];
         directions.sort_by_key(|&(x,z,_)| x * old.stand.x + z * old.stand.z != 0);
         for (x, z, facing) in directions {
             let steps = match x * old.stand.x + z * old.stand.z {
                 0 => 2,
-                1 if lift && s.dragon_phase == Some(2) => 4,
+                1 if cross || lift && s.dragon_phase == Some(2) => 4,
                 _ => continue,
             };
             let stand = center.offset(-x, 0, -z);
@@ -1373,6 +1411,9 @@ impl Cycle {
                 if !site.clear(w) || !Self::safe_site(s,w,site)
                     || (lift && self.lift_site(s,w,site).is_err())
                     || (!lift && !opportunity(s,site,false))
+                    || (cross && steps == 4 && !parts(s).is_some_and(|(h,n)|
+                        [h,n].into_iter().any(|e| e.pos.distance(site.head.center()) <= 4.2
+                            && e.pos.add(e.vel.scale(36.)).distance(site.head.center()) <= 4.2)))
                     || s.entities.iter().any(|e| e.alive && [site.foot,site.head].into_iter()
                         .any(|p| e.aabb().intersects(&Aabb::block(p))))
                 { continue; }
@@ -1380,7 +1421,7 @@ impl Cycle {
                     route.moves.len() == steps && route.moves.iter().all(|m|
                         m.from.manhattan(m.to) == 1 && m.to.y == old.stand.y
                         && w.block(m.to.down()).is_some_and(|b| b.id == "bedrock")
-                        && !threat_at(s, m.to.bottom_center())
+                        && hazard(s, m.to.bottom_center(), if cross && steps == 4 {36.} else {0.}).is_none()
                         && !Endgame::cloud_blocks(s, m.from.bottom_center(), m.to.bottom_center())
                         && !s.entities.iter().any(|e| e.alive && e.aabb()
                             .intersects(&Aabb::entity(m.to.bottom_center(),1.,1.8))))
@@ -1955,7 +1996,7 @@ impl Cycle {
         // placement is confirmed. Don't lock the next bed to the old
         // corner on the wider placement radius alone. Keep the growl
         // turn available while the boss moves out of the first lane.
-        if input.use_click && (self.scan_misses(s, site)
+        if input.use_click && (self.stranded_opening(s, site) || self.scan_misses(s, site)
             || self.uses > 0 && site.corner() && s.dragon_phase == Some(6)
                 && !opportunity(s, site, false))
         {
@@ -1982,6 +2023,7 @@ impl Cycle {
 #[cfg(test)]
 mod tests {
     mod timing;
+    mod opening;
     mod hybrid_trials;
     mod repeat_perch;
     mod inset;
