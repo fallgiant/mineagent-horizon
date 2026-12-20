@@ -407,6 +407,11 @@ fn inbound_jaw(s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
         if a.distance(center) > 4.2 || b.distance(center) > 4.2 { return false; }
         (a, b)
     };
+    clear_blast_line(w, site, now, next)
+}
+
+fn clear_blast_line(w: &dyn BlockView, site: Site, now: Vec3, next: Vec3) -> bool {
+    let center = site.head.center();
     [now, next].into_iter().all(|point| {
         let ray = point.sub(center);
         ray.y > 1. && (1..=42).all(|i| {
@@ -414,6 +419,40 @@ fn inbound_jaw(s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
             p == site.head || w.block(p).is_some_and(|b| b.is_air())
         })
     })
+}
+
+// A lateral sweep can turn away just outside the centre gate. Only on
+// departure, when waiting cannot improve that pass, check one point a
+// quarter block inside the three-block neck. Require a clear path to the
+// jaw as well, and keep the same inset inside the sphere through the click.
+fn departing_sweep(s: &Snapshot, w: &dyn BlockView, site: Site) -> bool {
+    if !site.corner() || s.dragon_phase != Some(3) || s.hurt_time > 0 || s.damage_taken > 0. {
+        return false;
+    }
+    let Some((h, n)) = parts(s) else { return false };
+    if h.health != n.health || !(0.9..=1.1).contains(&h.height)
+        || !(2.99..=3.01).contains(&n.width) || !(2.99..=3.01).contains(&n.height)
+    {
+        return false;
+    }
+    let center = site.head.center();
+    let leaving = |e: &EntityInfo| {
+        let d = e.pos.distance(center);
+        let next = e.pos.add(e.vel).distance(center);
+        e.vel.y < 0. && d > 4.2 && next > d && next <= 5.2
+    };
+    if !leaving(h) || !leaving(n) {
+        return false;
+    }
+    let delta = center.sub(n.pos);
+    let side = n.width * 0.5 - 0.25;
+    let now = n.pos.add(Vec3::new(
+        delta.x.clamp(-side, side), 0.1, delta.z.clamp(-side, side),
+    ));
+    let next = now.add(n.vel);
+    now.distance(center) <= 4.2 && next.distance(center) <= 4.2
+        && clear_blast_line(w, site, now, next)
+        && clear_blast_line(w, site, h.pos, h.pos.add(h.vel))
 }
 
 // A packet boundary can report zero velocities during a fast perch turn.
@@ -1821,7 +1860,8 @@ impl Cycle {
             if s.tick.saturating_sub(t) >= 3
                 && (self.uses == 0 || s.tick.saturating_sub(self.use_tick) >= 11)
                 && (opportunity(s, site, false)
-                    || self.uses == 0 && !self.perched && inbound_jaw(s, w, site))
+                    || self.uses == 0 && !self.perched && (inbound_jaw(s, w, site)
+                        || self.placed == 1 && !self.window_ended && departing_sweep(s, w, site)))
                 && self.followup_range(s, site, s.tick)
                 && matches!(s.crosshair,Some(Crosshair::Block{pos,..}) if pos==site.foot)
                 && interact::reachable(s, site.foot)
@@ -3311,6 +3351,74 @@ mod tests {
         for part in &mut s.entities { part.health = Some(175.); }
         c.observe(&s,&w);
         assert_eq!((c.pre,c.confirmed),(1,1));
+    }
+
+    #[test]
+    fn dragon15_departing_sweep_requires_a_receipted_bed_and_clear_neck_and_head() {
+        let (mut s, _, stage) = fixture();
+        let mut w = podium();
+        let site = Site {
+            stand: BlockPos::new(0, 62, 1),
+            foot: BlockPos::new(-2, 63, -2),
+            head: BlockPos::new(-2, 63, -3),
+            facing: "north",
+        };
+        // Supplied cycle, observed sweep at tick 3015. The next sampled
+        // head was already over six blocks away and settled opposite us.
+        s.tick = 3009;
+        s.pos = Vec3::new(0.70804, 62., 1.87968);
+        s.entities[0].pos = Vec3::new(1.52924, 67.20415, -2.14563);
+        s.entities[0].vel = Vec3::new(0.51064, -0.12041, 0.14966);
+        s.entities[1].pos = Vec3::new(0.79262, 67.31122, -1.47786);
+        s.entities[1].vel = Vec3::new(0.46007, -0.11961, 0.09979);
+        s.entities[1].width = 3.;
+        s.entities[1].height = 3.;
+        for (i, kind) in ["boots", "leggings", "chestplate", "helmet"].iter().enumerate() {
+            s.inventory[36 + i] = Some(Item::new(&format!("iron_{kind}"), 1));
+        }
+        let mut c = Cycle {
+            lab: true,
+            site: Some(site),
+            start: Some(2348),
+            descent: Some(2748),
+            placing: Some(Placed {
+                id: s.inventory[0].as_ref().unwrap().id.clone(),
+                count: 2,
+                tick: 3008,
+                confirmed: None,
+            }),
+            ..Default::default()
+        };
+        s.inventory[0] = None;
+        w.set(site.foot, "red_bed[facing=north,part=foot]");
+        w.set(site.head, "red_bed[facing=north,part=head]");
+        s.crosshair = Some(Crosshair::Block { pos: site.foot, face: interact::UP });
+        assert!(!opportunity(&s, site, false));
+        assert!(!inbound_jaw(&s, &w, site));
+        assert!(departing_sweep(&s, &w, site));
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        c.observe(&s, &w);
+        s.tick = 3015;
+        for reason in ["ascending", "closing", "thin", "high", "hurt", "phase"] {
+            let mut other = s.clone();
+            match reason {
+                "ascending" => other.entities[1].vel.y = 0.1,
+                "closing" => other.entities[0].vel.x = -0.5,
+                "thin" => other.entities[1].width = 1.,
+                "high" => other.entities.iter_mut().for_each(|e| e.pos.y += 0.2),
+                "hurt" => other.hurt_time = 1,
+                _ => other.dragon_phase = Some(6),
+            }
+            assert!(!departing_sweep(&other, &w, site), "{reason}");
+        }
+        w.set(site.head.up(), "end_stone");
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        w.set(site.head.up(), "air");
+        s.crosshair = None;
+        assert!(!c.tick(&s, &w, &stage).unwrap().use_click);
+        s.crosshair = Some(Crosshair::Block { pos: site.foot, face: interact::UP });
+        assert!(c.tick(&s, &w, &stage).unwrap().use_click);
+        assert_eq!((c.uses, c.confirmed), (1, 0));
     }
 
     #[test]
