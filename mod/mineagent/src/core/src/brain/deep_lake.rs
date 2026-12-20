@@ -801,9 +801,8 @@ impl Probe {
         // Climb only recorded treads, far enough that a full descent in
         // *any* heading still ends outside the twelve-block exclusion.
         let lower_threat = self.decision == "threat";
-        // After several flights, a narrow pocket can block both side
-        // cuts all the way through the last flight. Reuse the same three
-        // previews at increasing distances up the proven return stair.
+        // Check each of the last six recorded treads in a deep pocket.
+        // A single safe side seam can sit between two blocked landings.
         let deep_pocket = !lower_threat && self.legs >= 4;
         let mut clear_above = f64::NEG_INFINITY;
         if lower_threat {
@@ -858,11 +857,10 @@ impl Probe {
             {
                 return None;
             }
-            if deep_pocket && !matches!(i, 0 | 2 | 5) { continue; }
             if f64::from(m.to.y) <= clear_above {
                 continue;
             }
-            if previews >= FLIGHT - 1 { return None; }
+            if !deep_pocket && previews >= FLIGHT - 1 { return None; }
             previews += 1;
             // Validate a whole onward flight *and* a continuing ascent
             // from the proposed stance. This is a preview only. Real
@@ -1284,12 +1282,14 @@ impl Probe {
             FLIGHT
         };
         let preview = if opening { OPENING_DEPTH } else { length };
-        // Near the aquifer, look one tread beyond a descending handoff.
-        // A full flight into a blind pocket otherwise wins merely because
-        // it was the first heading. Preserve explicit survey budgets.
-        let deep = !opening && start.y <= -32 && stage.get("lakeSearchLegs").is_none();
-        let onward = if deep && descending {
-            (length + 1).min(start.y - BANK_Y)
+        // Preview the second flight on every uncapped descent. A four-step
+        // bore into a pocket otherwise beats a continuing stair as soon as
+        // the first heading clears. Never store the preview as executed
+        // treads: the next handoff must validate the terrain again.
+        let look_ahead = !opening && stage.get("lakeSearchLegs").is_none();
+        let deep = look_ahead && start.y <= -32;
+        let onward = if look_ahead && descending {
+            (2 * FLIGHT).min(start.y - BANK_Y)
         } else {
             preview
         };
@@ -1353,7 +1353,10 @@ impl Probe {
                     || s.entities.iter().any(|e| {
                         e.alive
                             && (e.hostile || e.targeting_me || e.fuse_lit)
-                            && e.pos.distance_sqr(to.center()) < 100.
+                            // Match deep_meal::equipped at the actual foot
+                            // position. Every tread can become a handoff
+                            // if the next cut is blocked or interrupted.
+                            && e.pos.distance_sqr(to.bottom_center()) <= 144.
                     })
                 {
                     break;
@@ -3145,6 +3148,60 @@ mod tests {
     }
 
     #[test]
+    fn shallow_probe_ranks_beyond_the_handoff_but_rechecks_the_next_cut() {
+        for depth in 5..=8 {
+            let (mut s, mut w, mut trail, stage) = mine_at(-8);
+            let origin = s.feet();
+            w.set(origin.offset(depth, -depth - 1, 0), "air");
+            let explicit = stage.clone().with("lakeSearchLegs", 1);
+            let limited = Probe::default().leg(&s, &w, &explicit, &trail, 0).unwrap();
+            assert_eq!(limited.last().unwrap().to, origin.offset(4, -4, 0));
+
+            let mut probe = Probe::default();
+            let flight = probe.leg(&s, &w, &stage, &trail, 0).unwrap();
+            assert_eq!(flight.len(), 4);
+            assert_eq!(flight.last().unwrap().to, origin.offset(0, -4, 4));
+            assert_eq!(probe.legs, 1);
+            assert!(!probe.columns.contains(&origin.offset(0, -5, 5)));
+            for m in flight {
+                land(&mut s, &mut w, &mut trail, &m);
+            }
+            let flooded = s.feet().offset(0, -1, 1);
+            w.set(flooded, "water");
+            let next = probe.leg(&s, &w, &stage, &trail, 0).unwrap();
+            assert_eq!(next.len(), 4);
+            assert!(next.iter().all(|m| m.to.z == s.feet().z && !m.breaks.contains(&flooded)));
+        }
+    }
+
+    #[test]
+    fn descent_stays_outside_the_next_probe_threat_radius() {
+        for kind in ["minecraft:cave_spider", "minecraft:spider"] {
+            let (mut s, mut w, mut trail, stage) = mine_at(-8);
+            let origin = s.feet();
+            // A legal departure, but the old straight landing would be
+            // eleven blocks from the spider and immediately retire the mine.
+            let mob = origin.offset(15, -4, 0).bottom_center();
+            s.entities.push(EntityInfo {
+                kind: kind.into(), alive: true, hostile: true, pos: mob,
+                ..Default::default()
+            });
+            let mut probe = Probe::default();
+            let flight = probe.leg(&s, &w, &stage, &trail, 0).unwrap();
+            assert_eq!(flight.last().unwrap().to, origin.offset(0, -4, 4));
+            for m in flight {
+                assert!(mob.distance_sqr(m.to.bottom_center()) > 144.);
+                land(&mut s, &mut w, &mut trail, &m);
+            }
+            assert!(deep_meal::equipped(&s, 0));
+            assert_eq!(probe.leg(&s, &w, &stage, &trail, 0).unwrap().len(), 4);
+            s.entities[0].pos = s.feet().offset(1, 0, 0).bottom_center();
+            assert!(probe.leg(&s, &w, &stage, &trail, 0).is_none());
+            assert_eq!(probe.decision, "threat");
+        }
+    }
+
+    #[test]
     fn deep_stair_prefers_a_continuing_flight_before_entering_a_pocket() {
         let (s, mut w, trail, stage) = mine_at(-37);
         let start = s.feet();
@@ -3507,7 +3564,7 @@ mod tests {
 
     #[test]
     fn a_deep_pocket_can_branch_before_the_last_flight_without_refunding_it() {
-        for case in ["clear","missing_tread","sealed","changed"] {
+        for case in ["clear","missing_tread","sealed","changed","narrow"] {
             let (mut s,mut w,mut trail,stage)=mine();
             let mut probe=Probe::default();
             for _ in 0..5 {
@@ -3517,7 +3574,8 @@ mod tests {
             }
             let bottom=s.feet();
             w.set(bottom.offset(1,-2,0),"air");
-            for k in 0..=if case=="sealed" {6} else {5} {
+            for k in 0..=if matches!(case, "sealed" | "narrow") {6} else {5} {
+                if case=="narrow" && k==2 {continue;}
                 for dz in [-1,1] {w.set(bottom.offset(-k,k-2,dz),"air");}
             }
             if case=="missing_tread" {w.set(bottom.offset(-4,3,0),"air");}
@@ -3527,7 +3585,7 @@ mod tests {
                 continue;
             }
             let walk=path.unwrap();
-            assert_eq!(walk.len(),6);
+            assert_eq!(walk.len(),if case=="narrow" {2} else {6});
             assert_eq!((probe.legs,probe.rejoins),(5,1));
             assert_eq!(probe.pocket_legs,[Some(5),None]);
             for m in walk {
