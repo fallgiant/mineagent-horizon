@@ -293,6 +293,38 @@ impl Window {
     }
 }
 
+fn meal_slot(s: &Snapshot) -> Option<usize> {
+    s
+        .inventory
+        .iter()
+        .take(36)
+        .enumerate()
+        .filter_map(|(i, item)| {
+            let item = item.as_ref()?;
+            if item.count == 0
+                || !matches!(
+                    item.short(),
+                    "bread"
+                        | "baked_potato"
+                        | "golden_carrot"
+                        | "cooked_beef"
+                        | "cooked_chicken"
+                        | "cooked_porkchop"
+                        | "cooked_mutton"
+                        | "cooked_cod"
+                        | "cooked_salmon"
+                        | "cooked_rabbit"
+                )
+            {
+                return None;
+            }
+            let (n, sat) = inventory::food_value(&item.id)?;
+            Some(((s.food + n >= 20, i < 9, (sat * 10.) as u32), i))
+        })
+        .max_by_key(|&(score, _)| score)
+        .map(|(_, i)| i)
+}
+
 impl Brain {
     pub(super) fn nether_wait_meal(&mut self, c: &mut Campaign, s: &Snapshot, w: &dyn BlockView) {
         let stage = &c.stages[c.index];
@@ -382,10 +414,20 @@ impl Brain {
                 return;
             }
         }
+        // A hunter can also be pinned before the first rod. Leave only
+        // during a confirmed single-caster reload, starting from a raised
+        // shield with a real meal available. Recheck the same shot, food
+        // and dry escape direction every tick until reaching meal range.
+        let objective = c.last.get("next").and_then(|n| n.s("kind"));
+        let wounded_hunt = available && objective == Some("fortress")
+            && s.health < 15. && s.food < 18 && gap.reload.is_some()
+            && (s.blocking || previous.is_some_and(|(id, shot, _)| gap.reload == Some((id, shot))))
+            && meal_slot(s).is_some();
         if available
             && !quiet
             && gap.bite.is_none()
-            && c.last.get("next").and_then(|n| n.s("kind")) == Some("pearls")
+            && (wounded_hunt || objective == Some("pearls") && s.count("gold_ingot") > 0
+                && s.count("blaze_rod") + s.count("blaze_powder") > 0)
             && self.combat.self_defense
             && self.combat.shield_enabled
             && self.combat.guard.is_none()
@@ -396,11 +438,9 @@ impl Brain {
             && self.pending_look.is_none()
             && (!s.using_item || s.blocking)
             && s.food > 6
-            && s.count("gold_ingot") > 0
-            && s.count("blaze_rod") + s.count("blaze_powder") > 0
             && let Some((id, shot)) = gap.reload
             && let Some(e) = s.entity(id)
-            && e.pos.distance_sqr(s.pos) >= 36.
+            && e.pos.distance_sqr(s.pos) >= if wounded_hunt { 16. } else { 36. }
             && let Some(dir) = Combat::leave_blaze_lane(
                 s,
                 w,
@@ -456,35 +496,7 @@ impl Brain {
         {
             return;
         }
-        let slot = s
-            .inventory
-            .iter()
-            .take(36)
-            .enumerate()
-            .filter_map(|(i, item)| {
-                let item = item.as_ref()?;
-                if item.count == 0
-                    || !matches!(
-                        item.short(),
-                        "bread"
-                            | "baked_potato"
-                            | "golden_carrot"
-                            | "cooked_beef"
-                            | "cooked_chicken"
-                            | "cooked_porkchop"
-                            | "cooked_mutton"
-                            | "cooked_cod"
-                            | "cooked_salmon"
-                            | "cooked_rabbit"
-                    )
-                {
-                    return None;
-                }
-                let (n, sat) = inventory::food_value(&item.id)?;
-                Some(((s.food + n >= 20, i < 9, (sat * 10.) as u32), i))
-            })
-            .max_by_key(|&(score, _)| score);
-        if let Some((_, slot)) = slot {
+        if let Some(slot) = meal_slot(s) {
             self.stage_gap_meal(s, slot, "nether_wait_meal");
             gap.retry = s.tick.saturating_add(60);
             if self.eating.is_some() {
@@ -554,6 +566,48 @@ mod tests {
         }
         s.entities.truncate(1);
         s.tick = 137;
+    }
+
+    #[test]
+    fn a_wounded_first_rod_hunter_can_leave_a_trench_for_a_meal_between_bursts() {
+        for case in ["clear", "no_guard", "healthy", "no_meal", "partial", "blocked", "fresh_shot"] {
+            let (mut b, mut s, mut w) = waiting("fortress");
+            s.health = if case == "healthy" { 20. } else { 13.3 };
+            s.food = 16;
+            if case == "no_meal" { s.inventory[3] = None; }
+            volley_at(&mut b, &mut s, &w, if case == "partial" { 2 } else { 3 }, 4.4);
+            s.blocking = case != "no_guard";
+            if case == "blocked" {
+                for (x, z) in [(-1,0), (0,1), (0,-1)] {
+                    w.set(s.feet().offset(x,-1,z), "lava");
+                }
+            }
+            b.campaign_tick(&s, &w);
+            let input = b.campaign.as_mut().unwrap().campaign_input.take();
+            assert!(b.eating.is_none());
+            if !matches!(case, "clear" | "fresh_shot") {
+                assert!(input.is_none(), "{case}");
+                continue;
+            }
+            let c = input.unwrap();
+            assert!(c.sprint && c.forward > 0. && !c.use_hold && !c.attack_click);
+            assert!(crate::geom::view_vector(c.yaw.unwrap(), 0.).x < -0.99);
+            s.blocking = false;
+            s.tick += 1;
+            if case == "fresh_shot" {
+                s.entities.push(EntityInfo { id: 100, alive: true, kind: "minecraft:small_fireball".into(),
+                    pos: s.pos.add(Vec3::new(2., 1., 0.)), vel: Vec3::new(-0.4,0.,0.), ..Default::default() });
+            }
+            b.campaign_tick(&s, &w);
+            let moving = b.campaign.as_mut().unwrap().campaign_input.take().is_some();
+            assert_eq!(moving, case == "clear");
+            if moving {
+                s.tick += 36;
+                s.pos.x -= 11.;
+                b.campaign_tick(&s, &w);
+                assert!(b.eating.is_some());
+            }
+        }
     }
 
     #[test]

@@ -714,6 +714,36 @@ mod tests {
     }
 
     #[test]
+    fn wounded_hunter_keeps_the_gap_for_one_salvo_without_a_new_approach() {
+        for (x, z) in [(1,0), (-1,0), (0,1), (0,-1)] {
+            let (mut s, w, _) = deck_hunt(x, z);
+            s.health = 6.6;
+            s.food = 16;
+            s.integrated = true;
+            s.inventory[1] = Some(Item::new("cooked_beef", 9));
+            s.inventory[crate::snapshot::OFFHAND] = Some(Item::new("shield",1));
+            s.entities[0].pos = s.feet().offset(18*x, 0, 18*z).bottom_center();
+            let mut bot = Endgame::default();
+            assert_eq!(bot.acquire(&s, &w, "blaze").unwrap().0, "game.get_state");
+            let mut danger = s.clone();
+            danger.entities[0].pos = danger.feet().offset(10*x, 0, 10*z).bottom_center();
+            assert!(!bot.keep_blaze_gap(&danger, &w));
+            let mut no_meal = s.clone();
+            no_meal.inventory[1] = None;
+            assert!(!bot.keep_blaze_gap(&no_meal, &w));
+            let mut no_shield = s.clone();
+            no_shield.offhand_cooldown = true;
+            assert!(!bot.keep_blaze_gap(&no_shield, &w));
+            s.tick += 239;
+            assert!(bot.keep_blaze_gap(&s, &w));
+            s.tick += 1;
+            assert!(!bot.keep_blaze_gap(&s, &w));
+            s.health = 18.;
+            assert!(!bot.keep_blaze_gap(&s, &w));
+        }
+    }
+
+    #[test]
     fn pearl_handoff_defends_one_open_deck_without_restarting_a_hunt_loop() {
         for (dx, dz) in [(1,0),(-1,0),(0,1),(0,-1)] {
             let (mut s, mut w, _) = deck_hunt(dx, dz);

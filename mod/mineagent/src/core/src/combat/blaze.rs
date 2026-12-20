@@ -123,7 +123,10 @@ impl Combat {
                     && e.alive
                     && e.health.is_none_or(|hp| hp > 0.)
                     && e.pos.is_finite()
-                    && (36.0..=48. * 48.).contains(&e.pos.distance_sqr(s.pos))
+                    // Knockback into a trench releases pursuit while a
+                    // close blaze can still fire across the gap. Do not
+                    // wait for a projectile inside shield warmup range.
+                    && (9.0..=48. * 48.).contains(&e.pos.distance_sqr(s.pos))
             })
             .min_by_key(|e| {
                 (
@@ -151,7 +154,9 @@ impl Combat {
             .and_then(|(_, t)| s.tick.checked_sub(t));
         if age.is_none_or(|dt| dt >= 70) || shot.is_some() {
             self.volley.idle_watch = Some((blaze.id, s.tick));
-        } else if age.is_some_and(|dt| dt >= 60) {
+        } else if age.is_some_and(|dt| dt >= 60)
+            && blaze.pos.distance_sqr(s.pos) >= 36. && s.health > 10.
+        {
             return;
         }
         self.cover_wait(s, w, c, aim);
@@ -371,6 +376,27 @@ mod tests {
                 }
                 assert!(input.use_hold && !input.moving(),"{mode} tick {age}");
             }
+        }
+    }
+
+    #[test]
+    fn unclaimed_close_volley_keeps_guard_at_the_lip_instead_of_pursuing() {
+        for (range, health) in [(4.3, 13.3), (18., 6.6)] {
+            let (mut combat, mut s, w) = wait_fixture();
+            s.health = health;
+            s.entities[0].pos = s.pos.add(Vec3::new(0., 0., range));
+            for age in 0..=150 {
+                s.tick += 1;
+                s.using_item = age > 0;
+                s.blocking = age >= 6;
+                let mut c = Controls::idle();
+                combat.idle_blaze_guard(&s, &w, &mut c);
+                assert!(c.use_hold && !c.attack_click && !c.moving(), "{range} tick {age}");
+            }
+            s.tick += 1;
+            let mut c = Controls { active: true, forward: 1., sprint: true, ..Controls::idle() };
+            combat.idle_blaze_guard(&s, &w, &mut c);
+            assert!(c.sprint && !c.use_hold && c.yaw.is_none());
         }
     }
 
