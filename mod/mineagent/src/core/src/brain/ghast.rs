@@ -20,13 +20,13 @@ pub(super) fn dry_wait(c: &Controls) -> bool {
 
 impl Brain {
     pub(super) fn ghast_defense(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        let ledge = self.ghast_ledge.take();
         if self.campaign.is_none()
             || !s.integrated
             || !s.in_world
             || s.creative
             || s.dead
             || !matches!(s.dimension.as_str(), "the_nether" | "minecraft:the_nether")
-            || !s.on_ground
             || s.in_water
             || s.in_lava
             || s.gliding
@@ -59,9 +59,16 @@ impl Brain {
             return None;
         }
 
+        // A blocked explosion still imparts momentum. The native fireball
+        // vanishes before the velocity update reaches the player.
+        self.ghast_ledge =
+            ledge.filter(|(tick, _)| s.tick.checked_sub(*tick).is_some_and(|dt| dt <= 14));
+        if !s.on_ground {
+            return self.catch_ledge(s, w);
+        }
         let previous = self.ghast_track.take();
         let mut nearest = f64::INFINITY;
-        let (e, vel, time) = s
+        let Some((e, vel, time)) = s
             .entities
             .iter()
             .filter_map(|e| {
@@ -103,7 +110,10 @@ impl Brain {
                     && line_of_sight(w, s.eye(), e.aabb().center()))
                 .then_some((e, vel, time))
             })
-            .min_by(|a, b| a.2.total_cmp(&b.2))?;
+            .min_by(|a, b| a.2.total_cmp(&b.2))
+        else {
+            return self.catch_ledge(s, w);
+        };
 
         let (yaw, pitch) = look_angles(s.eye(), e.aabb().center());
         let mut c = Controls {
@@ -148,6 +158,9 @@ impl Brain {
                         }
                         Some(Crosshair::Entity { .. }) => false,
                     };
+                if c.use_hold {
+                    self.brace_on_ledge(s, w, &mut c, yaw);
+                }
                 return Some(c);
             }
             c.pitch = Some(pitch);
@@ -179,6 +192,95 @@ impl Brain {
         }
         Some(c)
     }
+
+    fn brace_on_ledge(&mut self, s: &Snapshot, w: &dyn BlockView, c: &mut Controls, yaw: f32) {
+        let at = s.feet();
+        let center = at.bottom_center();
+        let toward = view_vector(yaw, 0.);
+        if (s.pos.y - center.y).abs() > 0.04
+            || !supported(w, at)
+            || supported(w, center.sub(toward).block())
+        {
+            return;
+        }
+        self.ghast_ledge = Some((s.tick, at));
+        // Bias the stance into the blast, never walking off this support.
+        // Sneak also limits residual ground drift as the shield warms up.
+        c.sneak = true;
+        let next = s
+            .pos
+            .add(s.vel.horizontal().scale(2.))
+            .add(toward.scale(0.1));
+        let offset = next.sub(center);
+        if s.vel.horizontal_length() < 0.12
+            && offset.dot(toward) < 0.4
+            && offset.x.abs() < 0.42
+            && offset.z.abs() < 0.42
+            && body_clear(w, next)
+        {
+            c.forward = 1.;
+        }
+    }
+
+    fn catch_ledge(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Controls> {
+        let (tick, at) = self.ghast_ledge?;
+        let to = at.bottom_center().sub(s.pos);
+        if !supported(w, at)
+            || !(-1.25..=0.03).contains(&to.y)
+            || to.horizontal_length() > 1.6
+            || !(0..=6).all(|i| body_clear(w, s.pos.add(to.scale(i as f64 / 6.))))
+        {
+            self.ghast_ledge = None;
+            return None;
+        }
+        let drift = s.vel.horizontal();
+        // Do not step back into a delayed explosion packet.
+        if s.on_ground
+            && s.tick - tick <= 2
+            && drift.horizontal_length() < 0.05
+            && to.horizontal_length() < 0.45
+        {
+            return Some(Controls {
+                active: true,
+                sneak: true,
+                ..Controls::idle()
+            });
+        }
+        let aim = to.horizontal().sub(drift.scale(2.5));
+        if s.on_ground
+            && to.horizontal_length() < 0.15
+            && drift.horizontal_length() < 0.05
+            && s.tick - tick > 2
+        {
+            self.ghast_ledge = None;
+            return None;
+        }
+        let correct = aim.horizontal_length() > 0.08;
+        Some(Controls {
+            active: true,
+            yaw: correct.then(|| crate::geom::yaw_of(aim)),
+            forward: if correct { 1. } else { 0. },
+            sprint: !s.on_ground && correct,
+            sneak: s.on_ground,
+            ..Controls::idle()
+        })
+    }
+}
+
+fn supported(w: &dyn BlockView, p: BlockPos) -> bool {
+    w.block(p.down())
+        .is_some_and(|b| b.full() && b.standable() && !b.dangerous && !b.unsafe_floor && !b.falls)
+}
+
+fn body_clear(w: &dyn BlockView, pos: Vec3) -> bool {
+    [-0.31, 0.31].into_iter().all(|dx| {
+        [-0.31, 0.31].into_iter().all(|dz| {
+            [0., 0.9, 1.8].into_iter().all(|dy| {
+                w.block(pos.add(Vec3::new(dx, dy, dz)).block())
+                    .is_some_and(|b| b.is_air())
+            })
+        })
+    })
 }
 
 fn free_hand(s: &Snapshot, slot: usize) -> bool {
@@ -317,6 +419,73 @@ mod tests {
                     s.millis += 50;
                 }
             }
+        }
+    }
+
+    #[test]
+    fn shielded_blast_on_a_single_column_keeps_steering_after_the_shot_despawns() {
+        for yaw in [0., 90., 180., -90.] {
+            let (mut b, mut s, mut w) = setup();
+            let anchor = s.feet();
+            w.ground -= 8;
+            w.set(anchor.down(), "obsidian");
+            let center = s.pos;
+            let dir = view_vector(yaw, 0.);
+            s.entities[0].pos = center.add(dir.scale(14.)).add(Vec3::new(0., 1., 0.));
+            s.entities[0].vel = dir.scale(-1.25);
+            let brace = b.ghast_defense(&s, &w).unwrap();
+            assert!(brace.use_hold && brace.sneak && brace.forward > 0. && !brace.jump);
+            s.pos = center.add(dir.scale(0.36));
+            s.tick += 1;
+            let edge = b.ghast_defense(&s, &w).unwrap();
+            assert!(edge.use_hold && edge.sneak && !edge.moving());
+            s.entities.clear();
+            s.tick += 1;
+            let stop = b.ghast_defense(&s, &w).unwrap();
+            assert!(stop.sneak && !stop.moving());
+            // The first shielded live trial lifted the player by 0.192
+            // and moved it 0.286 blocks one tick after shot removal.
+            s.pos = s.pos.sub(dir.scale(0.286)).add(Vec3::new(0., 0.192, 0.));
+            s.vel = dir.scale(-0.156).add(Vec3::new(0., 0.11, 0.));
+            s.on_ground = false;
+            s.tick += 1;
+            let catch = b.ghast_defense(&s, &w).unwrap();
+            assert!(catch.forward > 0. && !catch.sneak && !catch.jump);
+            assert!(view_vector(catch.yaw.unwrap(), 0.).dot(dir) > 0.99);
+            s.pos = center.sub(dir.scale(0.58));
+            s.vel = Vec3::ZERO;
+            s.on_ground = true;
+            s.tick += 5;
+            let land = b.ghast_defense(&s, &w).unwrap();
+            assert!(
+                land.sneak
+                    && land.forward > 0.
+                    && view_vector(land.yaw.unwrap(), 0.).dot(dir) > 0.99
+            );
+            s.pos = center;
+            s.tick += 1;
+            assert!(b.ghast_defense(&s, &w).is_none());
+            assert!(b.ghast_ledge.is_none());
+        }
+    }
+
+    #[test]
+    fn missing_or_obstructed_support_and_stale_shots_cancel_the_return() {
+        for cause in ["gone", "lava", "stale"] {
+            let (mut b, mut s, mut w) = setup();
+            let at = s.feet();
+            b.ghast_ledge = Some((s.tick, at));
+            s.entities.clear();
+            s.tick += 3;
+            s.on_ground = false;
+            s.pos = s.pos.add(Vec3::new(0., 0.2, -0.4));
+            match cause {
+                "gone" => w.set(at.down(), "air"),
+                "lava" => w.set(at, "lava"),
+                _ => s.tick += 15,
+            }
+            assert!(b.ghast_defense(&s, &w).is_none());
+            assert!(b.ghast_ledge.is_none());
         }
     }
 

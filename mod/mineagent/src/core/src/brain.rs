@@ -95,6 +95,7 @@ pub struct Brain {
     pending_inventory: VecDeque<InvOp>,
     idle_grid_since: Option<u64>,
     ghast_track: Option<(u64, i32, Vec3)>,
+    ghast_ledge: Option<(u64, BlockPos)>,
     pending_chat: VecDeque<String>,
     last: Option<Snapshot>,
     watch_seq: u64,
@@ -251,6 +252,7 @@ impl Brain {
             pending_inventory: VecDeque::new(),
             idle_grid_since: None,
             ghast_track: None,
+            ghast_ledge: None,
             packing: Default::default(),
             pending_chat: VecDeque::new(),
             last: None,
@@ -872,6 +874,7 @@ impl Brain {
 
     pub fn stop_all(&mut self, reason: &str) {
         self.ghast_track = None;
+        self.ghast_ledge = None;
         self.nav.stop();
         self.nav_task = None;
         self.flight=None;
