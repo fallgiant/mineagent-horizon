@@ -3,7 +3,9 @@
 python3 -B tools/qa/eye_lab.py VERSION --seed 12345 > trial.jsonl
 
 For a watch-only private agentdesk, add --agent-display after agentdesk env.
-Run once per seed. Keeps JSONL only. Scores the first native solution against
+Run once per seed. Set MINEAGENT_QA_INCIDENTS to an absolute private folder
+to keep native incident reports alongside the usual JSONL evidence.
+Scores the first native solution against
 the stronghold structure start nearest the first throw, not the portal room.
 Add --reach --seconds 1800 to require physical arrival within eight horizontal
 blocks of the frozen prediction. The time limit includes triangulation and travel.
@@ -28,6 +30,7 @@ from duel import RESOURCES, build
 from field import check
 import mq
 from qa_display import private_display
+from qa_incidents import retain
 
 CACHE = Path.home()/".cache/horizon-mineagent/tmp"
 NAME = "mineagent-eye-lab"
@@ -371,7 +374,11 @@ def run(args, *, trial_type=Trial):
                 shutdown(proc, NAME)
             finally:
                 mq.RUN = previous
-                emit("shutdown", exitCode=proc.returncode)
+                try:
+                    if proc.returncode is not None:
+                        retain(game)
+                finally:
+                    emit("shutdown", exitCode=proc.returncode)
         check(proc.returncode == 0, "Client shutdown failed")
         check(error <= args.max_error, "Prediction exceeded error budget")
     return error
