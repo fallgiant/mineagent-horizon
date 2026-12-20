@@ -18,6 +18,7 @@ if __name__ == "__main__":
 import field
 import field_lab
 import mq
+from qa_speed import accelerate
 from field import X, Y, Z, check
 from rest_lab import audit, emit
 from stair_escape_lab import run as disposable
@@ -108,6 +109,7 @@ def trial(proc, epoch, cancelled, case):
     setup(case)
     field_lab.session(proc, epoch)
     policy = dict(POLICY, allowParkour=False) if case == "walk" else POLICY
+    speed = accelerate(mq.call)
     cursors = {k: mq.ctl(k)["last"] for k in ("input-log", "events")}
     frames, plans = [], []
 
@@ -127,7 +129,7 @@ def trial(proc, epoch, cancelled, case):
 
     capture("start")
     try:
-        emit("start", epoch=epoch, case=case, policy=policy)
+        emit("start", epoch=epoch, case=case, policy=policy, speed=speed)
         check(mq.call("agent.campaign_start", **policy)["active"] is True, "Campaign refused")
         deadline = time.monotonic()+23
         while time.monotonic() < deadline:
@@ -160,6 +162,8 @@ def trial(proc, epoch, cancelled, case):
     proof = verify(case, frames, plans)
     check_terrain(case)
     check(field.player()["block_pos"][0] >= X+11, "Lost far bank")
+    if speed is not None:
+        proof["speed"] = speed
     return proof
 
 
