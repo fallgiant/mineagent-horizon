@@ -215,6 +215,126 @@ impl Survey {
         false
     }
 
+    // A broad valley can send the scout back down the other side of the
+    // same river. Before the next repeat would end the search, check for
+    // one reversible turn into unsurveyed ground. Charge it as an ordinary
+    // leg. Never clear history or extend the caller's remaining allowance.
+    pub(super) fn outbound(
+        &self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        proposed: BlockPos,
+        stride: usize,
+    ) -> Option<Vec<Move>> {
+        use MoveKind::{Ascend, Descend, Traverse};
+        let start = s.feet();
+        if self.exhausted
+            || self.repeated < REPEATS
+            || !self.revisits(proposed)
+            || !s.integrated
+            || !s.on_ground
+            || s.in_water
+            || s.in_lava
+            || s.on_fire
+            || s.hurt_time > 0
+            || s.damage_taken > 0.
+            || s.health < 16.
+            || s.food < 16
+            || start.y < 48
+            || buried(w, start)
+            || s.using_item
+            || s.gliding
+            || s.vehicle.is_some()
+            || s.players
+                .iter()
+                .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+            || s.entities
+                .iter()
+                .any(|e| e.is_player || e.short_kind() == "player")
+        {
+            return None;
+        }
+        let dry = |p: BlockPos| {
+            p.y >= 48
+                && w.block(p.down())
+                    .is_some_and(|b| !b.id.ends_with("_leaves") && !b.id.ends_with("ice"))
+                && w.block(p).is_some_and(|b| b.id != "snow")
+                && !s.entities.iter().any(|e| {
+                    e.alive
+                        && (e.hostile || e.targeting_me || e.fuse_lit)
+                        && e.pos.distance_sqr(p.center()) < 100.
+                })
+        };
+        if !dry(start) || !return_path::surface_safe(s, w, start) {
+            return None;
+        }
+        let fresh = |p: BlockPos| {
+            self.arrivals
+                .iter()
+                .map(|&q| horizontal_dist_sqr(p, q))
+                .min()
+                .unwrap_or(0)
+        };
+        let mut best = None;
+        // Alternating cardinal steps give a diagonal escape without any
+        // corner clipping or jumping. At most 8 x 24 landings examined.
+        for (dx, dz) in [
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+            (1, 1),
+            (-1, -1),
+            (1, -1),
+            (-1, 1),
+        ] {
+            let mut from = start;
+            let mut moves = Vec::new();
+            for i in 0..stride.min(24) {
+                let (x, z) = if dx * dz == 0 {
+                    (dx, dz)
+                } else if i % 2 == 0 {
+                    (dx, 0)
+                } else {
+                    (0, dz)
+                };
+                let Some(step) = [
+                    (0, Traverse, Traverse),
+                    (1, Ascend, Descend),
+                    (-1, Descend, Ascend),
+                ]
+                .into_iter()
+                .find_map(|(dy, kind, back)| {
+                    let q = from.offset(x, dy, z);
+                    if !dry(q) {
+                        return None;
+                    }
+                    let m = return_path::surface_step(s, w, from, q, kind)?;
+                    return_path::surface_step(s, w, q, from, back)?;
+                    Some(m)
+                }) else {
+                    break;
+                };
+                from = step.to;
+                moves.push(step);
+                let distance = fresh(from);
+                if distance < 12 * 12
+                    || horizontal_dist_sqr(start, from) < 12 * 12
+                    || self.near_bank(from)
+                    || self.revisits(from)
+                    || buried(w, from)
+                {
+                    continue;
+                }
+                let score = (distance, std::cmp::Reverse(moves.len()));
+                if best.as_ref().is_none_or(|(prior, _)| score > *prior) {
+                    best = Some((score, moves.clone()));
+                }
+            }
+        }
+        best.map(|(_, moves)| moves)
+    }
+
     // Called after direct and remembered bank approaches have first refusal,
     // only for an otherwise chargeable blind surface leg. An outbound escape
     // is always allowed. Issuing a waypoint does not prove it was visited.
@@ -285,6 +405,44 @@ mod tests {
         s.finish(Some(escape));
         assert_eq!(s.repeated, 0);
         assert!(s.begin(at(16, 18)));
+    }
+
+    #[test]
+    fn broad_river_return_turns_toward_fresh_land_only_on_a_verified_walk() {
+        use crate::sim::{GridWorld, Sim};
+        let mut survey = loop_back();
+        let start = *survey.arrivals.back().unwrap();
+        let proposed = at(16, 18);
+        let mut sim = Sim::new(GridWorld::flat(), start.bottom_center());
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        assert!(survey.outbound(&s, &sim.world, proposed, 8).is_none());
+        assert!(survey.outbound(&s, &sim.world, at(32, 40), 24).is_none());
+        let moves = survey.outbound(&s, &sim.world, proposed, 24).unwrap();
+        let end = moves.last().unwrap().to;
+        assert!((12..=24).contains(&moves.len()));
+        assert!(end.z > start.z && !survey.revisits(end));
+        for m in &moves {
+            assert!(m.breaks.is_empty() && m.place.is_none() && !m.sprint);
+            assert!(
+                return_path::surface_step(&s, &sim.world, m.to, m.from, MoveKind::Traverse)
+                    .is_some()
+            );
+        }
+        assert_eq!(survey.arrivals.len(), 13);
+        assert!(survey.begin(end));
+        survey.finish(None);
+        assert_eq!(survey.repeated, REPEATS);
+        for x in -5i32..=5 {
+            for z in -5i32..=5 {
+                if x.abs().max(z.abs()) == 5 {
+                    sim.world.set(start.offset(x, -1, z), "water");
+                }
+            }
+        }
+        assert!(survey.outbound(&s, &sim.world, proposed, 24).is_none());
+        assert!(!survey.begin(proposed));
+        assert!(survey.exhausted);
     }
 
     #[test]

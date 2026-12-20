@@ -311,6 +311,8 @@ pub(super) struct Memory {
     old_lanes: Lanes,
     sightings: VecDeque<Sighting>,
     glanced: Option<(BlockPos, u64)>,
+    moving_glance: Option<(BlockPos, u64)>,
+    last_rim_stop: Option<(BlockPos, u64)>,
     last: Option<(BlockPos, u64, bool, Option<BlockPos>)>,
     failed: VecDeque<(BlockPos, u64, bool)>,
     mining_frontier: crate::forage::Forage,
@@ -637,13 +639,52 @@ impl Speedcast {
     // cast. No horizon sweep, ordinary mould, cooling or partial waypoint.
     // Departure validates both directions before pinning the dry walk.
     pub(crate) fn departure_rim(s: &Snapshot, world: &dyn BlockView) -> Option<BlockPos> {
+        Self::glance_rim(s, world, Purpose::Departure, &VecDeque::new())
+    }
+
+    // A tree or lip can screen a pool from both endpoints of one dry
+    // survey leg. Only brake for a visible, funded and reachable cast.
+    // The ordinary handoff rechecks the actual stance before using a bucket.
+    pub(crate) fn moving_rim(&mut self, s: &Snapshot, world: &dyn BlockView) -> Option<BlockPos> {
+        if !eligible_glance(s)
+            || !Self::funded_cast(s)
+            || self
+                .survey
+                .moving_glance
+                .is_some_and(|(p, t)| s.tick >= t && (s.tick - t < 20 || p.dist_sqr(s.feet()) < 36))
+            || self.survey.last.is_some_and(|(p, t, water, _)| {
+                !water && s.tick >= t && s.tick - t < 60 && p.dist_sqr(s.feet()) < 16
+            })
+        {
+            return None;
+        }
+        self.survey.moving_glance = Some((s.feet(), s.tick));
+        self.survey.failed.retain(|(_, until, _)| *until > s.tick);
+        let bank = Self::glance_rim(s, world, Purpose::CastFrame, &self.survey.failed)?;
+        if self.survey.last_rim_stop.is_some_and(|(p, t)| {
+            s.tick
+                .checked_sub(t)
+                .is_some_and(|dt| dt < 400 && p.dist_sqr(bank) <= 100)
+        }) {
+            return None;
+        }
+        self.survey.last_rim_stop = Some((bank, s.tick));
+        Some(bank)
+    }
+
+    fn glance_rim(
+        s: &Snapshot,
+        world: &dyn BlockView,
+        purpose: Purpose,
+        failed: &VecDeque<(BlockPos, u64, bool)>,
+    ) -> Option<BlockPos> {
         let mut w = Survey::new(world, GLANCE_READS);
         let mut seeds = Vec::new();
         for r in [4i32, 8, 12, 16] {
             for (x, z) in DIR {
                 for side in (-r..r).step_by(4) {
                     for dy in [-1, -2] {
-                        let p = s.feet().offset(x*r - z*side, dy, z*r + x*side);
+                        let p = s.feet().offset(x * r - z * side, dy, z * r + x * side);
                         if source(&w, p, false) && visible(s, &w, p) {
                             seeds.push(p);
                         }
@@ -651,11 +692,31 @@ impl Speedcast {
                 }
             }
         }
-        if seeds.is_empty() { return None; }
+        if seeds.is_empty() {
+            return None;
+        }
         // Only a line-of-sight hit may pay for the bounded rim preview.
-        w.limit = 2048;
+        // Departure already checks the path separately. An interruption
+        // needs room for the route proof here, inside the same bounded view.
+        w.limit = if purpose == Purpose::Departure {
+            2048
+        } else {
+            4096
+        };
         let mut probes = 2;
-        route(s, &w, Purpose::Departure, (seeds, visible), &VecDeque::new(), &mut probes, &mut Scan::default()).map(|r| r.0)
+        let (bank, _) = route(
+            s,
+            &w,
+            purpose,
+            (seeds, visible),
+            failed,
+            &mut probes,
+            &mut Scan::default(),
+        )?;
+        if purpose == Purpose::CastFrame && bank == s.feet() {
+            super::hint_with_break(s, &w, true)?;
+        }
+        Some(bank)
     }
 
     // A conventional obsidian survey already pays to locate nearby lava.
@@ -2280,6 +2341,51 @@ mod tests {
         w.1.set(0);
         assert!(Speedcast::departure_rim(&s,&w).is_some());
         assert!(w.1.get() <= 2048);
+    }
+
+    #[test]
+    fn funded_walk_brakes_once_for_a_visible_reachable_compact_cast() {
+        use std::cell::Cell;
+        struct Count(GridWorld, Cell<usize>);
+        impl BlockView for Count {
+            fn block(&self, p: BlockPos) -> Option<BlockInfo> {
+                self.1.set(self.1.get() + 1);
+                self.0.block(p)
+            }
+        }
+        let mut sim = compact_pool((0, 1), 10);
+        sim.give(5, "shield", 1);
+        sim.give(6, "bread", 3);
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        let mut world = Count(sim.world, Cell::new(0));
+        let mut policy = Speedcast::default();
+        for y in 64..=66 {
+            world.0.set(BlockPos::new(0, y, 3), "stone");
+        }
+        assert!(policy.moving_rim(&s, &world).is_none());
+        assert!((1..=GLANCE_READS).contains(&world.1.get()));
+        for y in 64..=66 {
+            world.0.set(BlockPos::new(0, y, 3), "air");
+        }
+        world.1.set(0);
+        s.tick += 40;
+        assert!(policy.moving_rim(&s, &world).is_none());
+        assert_eq!(world.1.get(), 0, "no repeated scan from a stationary cell");
+        let mut policy = Speedcast::default();
+        let bank = policy.moving_rim(&s, &world).expect("verified cast");
+        assert!(world.1.get() <= 4096);
+        assert_eq!(bank, BlockPos::new(0, 64, 8));
+        s.tick += 40;
+        s.pos = Vec3::new(0.5, 64., 6.5);
+        assert!(
+            policy.moving_rim(&s, &world).is_none(),
+            "do not interrupt twice for the same bank"
+        );
+        world.1.set(0);
+        s.inventory[1] = None;
+        assert!(Speedcast::default().moving_rim(&s, &world).is_none());
+        assert_eq!(world.1.get(), 0);
     }
 
     #[test]

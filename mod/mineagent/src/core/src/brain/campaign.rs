@@ -1593,6 +1593,19 @@ impl Brain {
                 }
                 let conventional = ids.iter().any(|id| id.as_str().is_some_and(|v|
                     v.trim_start_matches("minecraft:") == "obsidian"));
+                if !found && matches!(c.last.s("strategy"), Some("surface_forage" | "survey_bank"))
+                    && ids.iter().any(|id| id.as_str() == Some("lava"))
+                    && (conventional || c.scout_hint.b("seekLake") == Some(true))
+                    && s.millis >= c.cast_after
+                    && let Some(stage) = c.stages.get(c.index)
+                    && lava_survey::Survey::automatic(stage) && stage.b("fastStart") == Some(true)
+                    && let Some(rim) = c.speedcast.moving_rim(s,w)
+                {
+                    found = true;
+                    c.next = s.millis + 200;
+                    c.last.set("strategy","settle_for_lava");
+                    c.last.set("visibleRim",rim.arr());
+                }
                 // The level iron leg follows a failed six-block gather survey.
                 // Seeing the rejected face again while cutting the first tread
                 // used to cancel the approach before the miner could move.
@@ -4332,6 +4345,20 @@ impl Brain {
                     return;
                 }
             }
+        }
+        if seek_lake && ids.as_slice() == ["lava"] && c.lava_start.is_some()
+            && strategy == "surface_forage" && surface_walk.is_none() && return_step.is_none()
+            && lava_survey::Survey::automatic(stage) && !c.lake_recovery.charged
+            && s.count("water_bucket") > 0 && s.count("bucket") > 0
+            && crate::speedcast::igniter(s).is_some()
+            && !c.stair_exit.as_ref().is_some_and(|(dim,p)| dim == &s.dimension && p.y > origin.y)
+            && let Goal::Block(p) = &goal
+            && let Some(moves) = c.lava_survey.outbound(s,w,*p,stage.i("stride").unwrap_or(24).clamp(4,24) as usize)
+            && let Some(last) = moves.last()
+        {
+            goal = Goal::Block(last.to);
+            surface_walk = Some(moves);
+            c.last.set("lakeOutbound",true);
         }
         // Tree scouting resolves and pins its walk before the navigator
         // starts. Apply the same jump policy to that search and execution.
