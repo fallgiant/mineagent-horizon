@@ -780,7 +780,8 @@ impl Speedcast {
         } else {
             Purpose::CoolEdge
         };
-        survey(s, world, &VecDeque::new(), purpose, None, log, pool).0.map(|r| r.1)
+        survey(s, world, &VecDeque::new(), purpose, None, log, pool).0
+            .filter(|r| r.0 != s.feet()).map(|r| r.1)
     }
 
     // Passive observations only at non-lake handoffs. At most 160 quick
@@ -897,7 +898,8 @@ impl Speedcast {
             memory.lake_sample = Some((s.tick, s.feet(), empty));
             if limited { memory.limited_cast = Some((s.tick, s.feet())); }
         }
-        memory.last = Some((s.feet(), s.tick, water, route.map(|r| r.0)));
+        // A stationary water preview is a request to settle, not a failed walk.
+        memory.last = Some((s.feet(), s.tick, water, route.filter(|r| r.0 != s.feet()).map(|r| r.0)));
         route.map(|r| r.1)
     }
 }
@@ -1167,7 +1169,7 @@ fn survey(
     log.finish(s, purpose, &stats, result);
     let limited = purpose == Purpose::CastFrame && stats.horizon && stats.horizon_cut
         && !stats.denied && result.is_none() && stats.visible == 0;
-    (result.filter(|r| r.0 != s.feet()), result.is_none() && !stats.denied && stats.seeds == 0, limited)
+    (result.filter(|r| water || r.0 != s.feet()), result.is_none() && !stats.denied && stats.seeds == 0, limited)
 }
 
 type SightCheck = fn(&Snapshot, &dyn BlockView, BlockPos) -> bool;
@@ -1589,7 +1591,23 @@ fn route(
         }
     }
     banks.sort_by_key(|v| v.0);
-    if banks.first().is_some_and(|v| v.1 == s.feet()) {
+    if water {
+        // Several connected sources can nominate the same landing. Spend
+        // the six route previews on distinct stances. Unlike lava casting,
+        // the last step may be on a narrow beach with an obstructed ray.
+        let mut distinct = HashSet::new();
+        banks.retain(|b| distinct.insert(b.1));
+        if banks.first().is_some_and(|v| v.1 == s.feet()) {
+            stats.previews += 1;
+            if crate::portal::casting_hint(s, w).is_some_and(|hint|
+                hint.s("operation") == Some("fill_bucket")
+                    && hint.get("stand") == Some(&Json::from(s.feet().arr())))
+            {
+                return Some((s.feet(), s.feet()));
+            }
+            banks.remove(0);
+        }
+    } else if banks.first().is_some_and(|v| v.1 == s.feet()) {
         return Some((s.feet(), s.feet()));
     }
     let before = banks.len();
@@ -3209,6 +3227,24 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn current_bank_needs_a_live_bucket_ray_before_requesting_a_stop() {
+        for d in DIR {
+            let mut sim = prep();
+            sim.give(1, "bucket", 1);
+            pond(&mut sim.world, d, 1, "water");
+            let mut s = sim.snapshot();
+            let mut policy = Speedcast::default();
+            assert_eq!(policy.approach_bank(&s, &sim.world), Some(s.feet()));
+            assert_eq!(policy.water_report().s("outcome"), Some("at_bank"));
+            assert_eq!(policy.survey_mining_bank(&s, &sim.world, false), None);
+            s.block_reach = 0.5;
+            let mut short = Speedcast::default();
+            assert_eq!(short.approach_bank(&s, &sim.world), None);
+            assert_ne!(short.water_report().s("outcome"), Some("at_bank"));
+        }
+    }
+
     #[test]
     fn empty_buckets_prioritize_water_and_prepared_ones_lava() {
         let mut sim = prep();

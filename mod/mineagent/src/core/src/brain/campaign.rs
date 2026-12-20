@@ -4005,8 +4005,9 @@ impl Brain {
                 goal = Goal::Block(m.to);
                 return_step = Some(m);
                 strategy = "cut_return_step";
-            } else if fresh_scout && next.b("returnForHandles")==Some(true)
-                && ids.iter().any(|id|id.ends_with("_log"))
+            } else if fresh_scout && allow_break
+                && ((next.b("returnForHandles")==Some(true) && ids.iter().any(|id|id.ends_with("_log")))
+                    || seek_bank && origin.y < 48)
                 && stage.s("goal")==Some("credits") && stage.b("explore")!=Some(false)
                 && c.stationary_surveys % 8 == 1
                 && let Some(moves)=mineral_exit::bypass(s,w)
@@ -4057,6 +4058,15 @@ impl Brain {
             } else if seek_lake && !ids.contains(&"gravel") && c.stationary_surveys < 2
                 && let Some(p) = c.speedcast.approach_bank(s,w)
             {
+                // The survey can start while descending and hand off after
+                // landing. Stop on a verified bucket ray instead of walking
+                // away. The next mission still has to confirm the source.
+                if p == s.feet() && ids.as_slice() == ["water"] {
+                    c.phase = "settling_at_bank";
+                    c.last.set("strategy", "settle_for_water");
+                    c.next = s.millis + 250;
+                    return;
+                }
                 goal = Goal::Block(p);
                 strategy = "approach_bank";
             } else if bank_search && !food_search && exit.is_none() && c.stationary_surveys < 2
@@ -7344,6 +7354,26 @@ mod tests {
             s.pos.y = -17.;
             assert!(!c.settling_bank(&s,&w));
         }
+    }
+
+    #[test]
+    fn water_scout_on_a_verified_bank_replans_without_spending_another_leg() {
+        let (mut b, mut s, mut w) = fixture();
+        s.integrated = true;
+        s.inventory[0] = Some(Item::new("bucket", 2));
+        for x in 1..=5 {
+            for z in -2..=2 {
+                w.set(s.feet().offset(x,-1,z), "water");
+            }
+        }
+        let stage = goal("credits").with("freshWorld", true);
+        start(&mut b,&s,&w,stage.clone());
+        let mut c = b.campaign.take().unwrap();
+        let hint = Json::obj().with("kind","scout").with("seekLake",true).with("lookFor",vec!["water"]);
+        b.scout(&mut c, &s, &w, &stage, &hint);
+        assert_eq!(c.last.s("strategy"),Some("settle_for_water"),"{}",c.last);
+        assert_eq!(c.next, s.millis + 250);
+        assert!(b.nav_task.is_none() && c.lake_legs == 0);
     }
 
     #[test]
