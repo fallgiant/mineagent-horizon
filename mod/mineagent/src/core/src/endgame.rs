@@ -1543,7 +1543,18 @@ impl Endgame {
                             let d = m.to.bottom_center().sub(s.pos).horizontal();
                             if Self::cloud_blocks(s, s.pos, m.to.bottom_center()) { return false; }
                             let from = if m.from == s.feet() { s.pos } else { m.from.bottom_center() };
-                            (!body || d.dot(away) >= -0.1 && d.dot(away) + 1. >= d.length() * 0.35
+                            // From the edge of a podium block a lateral first
+                            // step can actually end farther out even when its
+                            // tangent projection is negative. Check the full
+                            // segment against the same 0.1 inward allowance.
+                            let outward = d.dot(away) >= -0.1 || body && m.from == s.feet()
+                                && m.from.manhattan(m.to) == 1 && s.dragon_phase == Some(7)
+                                && m.to.bottom_center().horizontal_length() >= s.pos.horizontal_length()
+                                && {
+                                    let t = (-s.pos.dot(d) / d.length_sqr().max(0.001)).clamp(0., 1.);
+                                    s.pos.add(d.scale(t)).horizontal_length() + 0.1 >= s.pos.horizontal_length()
+                                };
+                            (!body || outward && d.dot(away) + 1. >= d.length() * 0.35
                                 && Self::clears_seated_jaw(s, from, m.to.bottom_center())
                                 && !s.entities.iter().any(|e| e.alive && e.hostile
                                     && e.short_kind()=="ender_dragon"
