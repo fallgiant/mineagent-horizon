@@ -764,6 +764,9 @@ impl Campaign {
             .with("sleepingHead", s.sleeping_head.map(|p| p.arr()))
             .with("dragonCycle", self.endgame.cycle_report())
             .with("stronghold", self.endgame.stronghold_report())
+            .with("netherShelf", (s.in_world && s.dimension == self.dimension
+                && matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether"))
+                .then(|| self.endgame.shelf_report()))
             .with("basaltCrossing", (s.in_world && s.dimension == self.dimension
                 && matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether"))
                 .then(|| self.sea.report()))

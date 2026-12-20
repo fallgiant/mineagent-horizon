@@ -68,8 +68,10 @@ impl Coverage {
         f: BlockPos,
     ) -> Option<(BlockPos, Step)> {
         if !tread(s, w, f) {
+            self.shelf_probe = Some((s.tick, "unsafe_origin"));
             return None;
         }
+        self.shelf_probe = Some((s.tick, "no_landing"));
         let mut via = BTreeMap::from([(f, f)]);
         let mut queue = VecDeque::from([(f, 0)]);
         while let Some((p, depth)) = queue.pop_front() {
@@ -87,6 +89,7 @@ impl Coverage {
                     q = via[&q];
                     path.push_front(q);
                 }
+                self.shelf_probe = Some((s.tick, "route_rejected"));
                 return self.resume_bend(
                     s,
                     w,
@@ -209,6 +212,65 @@ mod tests {
         let mut c = Coverage::default();
         c.shelf_wait = Some((f, 0, 4));
         (w, s, c)
+    }
+
+    #[test]
+    fn isolated_notch_can_climb_back_to_a_high_pad_with_little_history() {
+        for (dx, dz) in AXES {
+            let f = BlockPos::new(7, 52, -11);
+            let cell = |x, y, z| f.offset(x * dx - z * dz, y, x * dz + z * dx);
+            let mut w = GridWorld::flat();
+            w.ground = 20;
+            w.set(f.down(), "warped_wart_block");
+            w.set(cell(-1, 0, 0), "warped_wart_block");
+            w.set(cell(0, -1, 1), "warped_wart_block");
+            w.set(cell(0, 1, 1), "warped_wart_block");
+            for x in 1..=3 {
+                w.set(cell(x, 0, 0), "warped_wart_block");
+            }
+            for z in 1..=3 {
+                w.set(cell(3, 0, z), "warped_wart_block");
+            }
+            w.set(cell(4, 1, 3), "warped_nylium");
+            w.set(cell(4, 2, 4), "warped_nylium");
+            for x in 3..=7 {
+                for z in 5..=9 {
+                    w.set(cell(x, 3, z), "warped_nylium");
+                }
+            }
+            let mut s = Sim::new(w.clone(), f.bottom_center()).snapshot();
+            s.integrated = true;
+            s.dimension = "minecraft:the_nether".into();
+            s.pos = s.pos.add(Vec3::new(-0.2 * dx as f64, 0., -0.2 * dz as f64));
+            let mut e = Endgame::default();
+            e.visit(cell(5, 4, 7));
+            e.visit(cell(3, 1, 2));
+            for dt in [0, 23] {
+                s.tick = dt;
+                assert_eq!(e.acquire(&s, &w, "blaze").unwrap().0, "game.get_state");
+            }
+            assert_eq!(e.shelf_report().s("reason"), Some("notch_wait"));
+            s.tick = 24;
+            let (tool, args) = e.acquire(&s, &w, "blaze").unwrap();
+            assert_eq!(tool, "baritone.goto");
+            assert_eq!(e.shelf_report().s("reason"), Some("bend_started"));
+            assert_eq!(e.last_survey, Some(cell(1, 1, 0)));
+            assert_eq!(args.b("allowBreak"), Some(false));
+            assert_eq!(args.b("allowPlace"), Some(false));
+            assert_eq!(args.i("maxFall"), Some(1));
+            let mut next = e.last_survey.unwrap();
+            for _ in 0..12 {
+                s.pos = next.bottom_center();
+                s.tick += 16;
+                if e.nether_coverage.bend.is_none() {
+                    break;
+                }
+                next = e.nether_coverage.escape(&s, &w, false, 0).unwrap().0;
+            }
+            assert!(e.nether_coverage.bend.is_none());
+            assert_eq!(s.feet().y, f.y + 4);
+            assert!((-1..=1).all(|x| (-1..=1).all(|z| dry(&w, s.feet().offset(x, 0, z)))));
+        }
     }
 
     #[test]

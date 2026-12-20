@@ -1187,6 +1187,10 @@ impl Endgame {
         self.cycle.tick(s, w, stage)
     }
 
+    pub(crate) fn shelf_report(&self) -> Json {
+        self.nether_coverage.shelf_report(self.visited.len())
+    }
+
     pub(crate) fn cycle_report(&self) -> Json {
         let mut report = self.cycle.report();
         report.set("crystalApproaches", self.cage_visits.len());
@@ -3378,7 +3382,8 @@ impl Endgame {
             self.survey_origin=Some(feet);
             return Some(step);
         }
-        if kind == "blaze" && self.visited.len() >= 3
+        if kind == "blaze"
+            && (self.visited.len() >= 3 || fortress::notched(s, w, feet))
             && let Some((p, step)) = self.nether_coverage.shelf_turn(s, w)
         {
             self.visit(p);

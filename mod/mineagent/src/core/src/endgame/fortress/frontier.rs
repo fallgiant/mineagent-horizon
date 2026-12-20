@@ -85,29 +85,45 @@ pub(super) fn route(s: &Snapshot, w: &dyn BlockView, to: BlockPos) -> Option<(Bl
     Some((p, step))
 }
 
+// A single step out of a depression may lead to a shelf many levels
+// higher. The level grids cannot discover it, even on an unvisited route.
+pub(in crate::endgame) fn notched(s: &Snapshot, w: &dyn BlockView, f: BlockPos) -> bool {
+    let axes = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+    shelf_ready(s)
+        && dry(w, f)
+        && w.block(f.up().up()).is_some_and(|b| b.is_air())
+        && !axes.into_iter().any(|(x, z)| dry(w, f.offset(x, 0, z)))
+        && axes.into_iter().any(|(x, z)| dry(w, f.offset(x, 1, z)))
+}
+
 fn shelf_ready(s: &Snapshot) -> bool {
-    s.integrated
-        && s.in_world
-        && !s.creative
-        && !s.dead
-        && s.on_ground
-        && s.health >= 14.
-        && s.food >= 12
-        && !s.on_fire
-        && !s.in_lava
-        && !s.in_water
-        && s.hurt_time == 0
-        && s.damage_taken == 0.
-        && !s.screen_open
-        && !s.using_item
-        && s.vehicle.is_none()
-        && s.vehicle_id.is_none()
-        && s.pos.is_finite()
-        && s.dimension.trim_start_matches("minecraft:") == "the_nether"
-        && s.players
-            .iter()
-            .all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
-        && !s.entities.iter().any(|e| e.is_player)
+    shelf_blocker(s).is_none()
+}
+
+fn shelf_blocker(s: &Snapshot) -> Option<&'static str> {
+    if !s.integrated
+        || !s.in_world
+        || s.creative
+        || s.dead
+        || s.dimension.trim_start_matches("minecraft:") != "the_nether"
+    {
+        Some("world")
+    } else if !s.on_ground || !s.pos.is_finite() || s.in_lava || s.in_water || s.on_fire {
+        Some("footing")
+    } else if !(s.health >= 14.) || s.food < 12 || s.hurt_time != 0 || s.damage_taken != 0. {
+        Some("condition")
+    } else if s.screen_open || s.using_item || s.vehicle.is_some() || s.vehicle_id.is_some() {
+        Some("busy")
+    } else if s
+        .players
+        .iter()
+        .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        || s.entities.iter().any(|e| e.is_player)
+    {
+        Some("not_solo")
+    } else {
+        None
+    }
 }
 
 impl Coverage {
@@ -172,13 +188,23 @@ impl Coverage {
         s: &Snapshot,
         w: &dyn BlockView,
     ) -> Option<(BlockPos, Step)> {
-        if !shelf_ready(s) {
+        if let Some(reason) = shelf_blocker(s) {
+            self.shelf_probe = Some((s.tick, reason));
             self.shelf_wait = None;
             return None;
         }
         let f = travel_origin(s, w);
         let Some((_, retry, phase)) = self.shelf_wait.filter(|(at, _, _)| *at == f) else {
-            self.shelf_wait = Some((f, s.tick.saturating_add(24), 0));
+            let first = if notched(s, w, f) { 4 } else { 0 };
+            self.shelf_probe = Some((
+                s.tick,
+                if first == 4 {
+                    "notch_wait"
+                } else {
+                    "grid_wait"
+                },
+            ));
+            self.shelf_wait = Some((f, s.tick.saturating_add(24), first));
             return None;
         };
         if s.tick < retry {
@@ -189,11 +215,18 @@ impl Coverage {
             .retain(|&(_, t)| s.tick.checked_sub(t).is_some_and(|age| age < 1200));
         let probe = Probe(w, Cell::new(0));
         let w = &probe;
-        // After all four shifted grids failed, spend one probe on
+        // Once per rotation (first in a notch), spend one probe on
         // connected cardinal turns without relaxing diagonal clearance.
         if phase == 4 {
-            return self.find_bend(s, w, f);
+            let result = self.find_bend(s, w, f);
+            if result.is_some() {
+                self.shelf_probe = Some((s.tick, "bend_started"));
+            } else if w.1.get() >= READ_LIMIT {
+                self.shelf_probe = Some((s.tick, "read_limit"));
+            }
+            return result;
         }
+        self.shelf_probe = Some((s.tick, "grid_miss"));
         let pad =
             |p: BlockPos| dry(w, p) && w.block(p.down()).is_some_and(|b| b.full() && !b.falls);
         let mut options = Vec::new();
@@ -242,6 +275,7 @@ impl Coverage {
                     self.shelf_turns.pop_front();
                 }
                 self.shelf_turns.extend([(f, s.tick), (stop, s.tick)]);
+                self.shelf_probe = Some((s.tick, "grid_route"));
                 return Some((stop, step));
             }
             if attempted.len() >= 4 {
@@ -260,7 +294,16 @@ impl Coverage {
     ) -> Option<(BlockPos, Step)> {
         let pending = self.pending.take();
         if let Some(bend) = self.bend.take() {
-            return self.resume_bend(s, &Probe(w, Cell::new(0)), bend);
+            let result = self.resume_bend(s, &Probe(w, Cell::new(0)), bend);
+            self.shelf_probe = Some((
+                s.tick,
+                match (&result, &self.bend) {
+                    (None, _) => "bend_invalidated",
+                    (Some(_), None) => "final_leg",
+                    _ => "bend_next",
+                },
+            ));
+            return result;
         }
         if self.samples.len() < 6
             || !s.on_ground

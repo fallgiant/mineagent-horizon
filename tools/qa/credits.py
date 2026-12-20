@@ -91,6 +91,16 @@ def mould_telemetry(campaign):
     return {"speedcastTrace": sample} if "confirmed" in sample else {}
 
 
+def shelf_telemetry(campaign):
+    """Keep the native probe tick separate from the campaign sample tick."""
+    trace = campaign.get("netherShelf")
+    if not isinstance(trace, dict):
+        return {}
+    fields = {"tick": int, "reason": str, "visits": int, "pending": bool, "nextPhase": int}
+    sample = {k: trace[k] for k, t in fields.items() if type(trace.get(k)) is t}
+    return {"netherShelf": sample} if "tick" in sample and "reason" in sample else {}
+
+
 def basalt_telemetry(campaign):
     """Keep compact diagnostics in existing samples without new audit events or probes."""
     trace = campaign.get("basaltCrossing")
@@ -657,7 +667,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                      deepLakeLegs=campaign.get("deepLakeLegs"), deepLakeProbe=campaign.get("deepLakeProbe"),
                      conventionalBankMisses=campaign.get("conventionalBankMisses"),
                      island=campaign.get("island"), boat=campaign.get("boat"),
-                     **basalt_telemetry(campaign), **mould,
+                     **basalt_telemetry(campaign), **shelf_telemetry(campaign), **mould,
                      inventory=inventory["counts"], **forage_telemetry(observed),
                      **mining_telemetry(state, inventory, nav, campaign),
                      **picks.sample(observed, time.monotonic(), campaign.get("mission")),

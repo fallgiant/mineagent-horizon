@@ -3,6 +3,7 @@
 use super::*;
 pub(super) mod egress;
 mod frontier;
+pub(super) use frontier::notched;
 pub(super) mod ranged;
 pub(super) mod farm;
 
@@ -22,11 +23,24 @@ pub(super) struct Coverage {
     pocket_phase: usize,
     deck_retry: u64,
     bend: Option<frontier::Bend>,
+    shelf_probe: Option<(u64, &'static str)>,
     shelf_wait: Option<(BlockPos, u64, u8)>,
     shelf_turns: std::collections::VecDeque<(BlockPos, u64)>,
 }
 
 impl Coverage {
+    pub(super) fn shelf_report(&self, visits: usize) -> Json {
+        let Some((tick, reason)) = self.shelf_probe else {
+            return Json::Null;
+        };
+        Json::obj()
+            .with("tick", tick)
+            .with("reason", reason)
+            .with("visits", visits)
+            .with("pending", self.bend.is_some())
+            .with("nextPhase", self.shelf_wait.map(|(_, _, phase)| u32::from(phase)))
+    }
+
     pub(super) fn record(&mut self, s: &Snapshot, w: &dyn BlockView) {
         if self.shelf_wait.is_some_and(|(at, _, _)| at != s.feet()) {
             self.shelf_wait = None;

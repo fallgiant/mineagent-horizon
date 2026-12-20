@@ -44,6 +44,15 @@ class SurveyReceiptTests(unittest.TestCase):
 
 
 class BasaltTelemetryTests(unittest.TestCase):
+    def test_shelf_diagnostics_keep_only_typed_probe_fields(self):
+        with patch.object(credits, "native") as native:
+            for value in (None, {}, {"tick": True, "reason": "not_ready"}, {"tick": 2}):
+                self.assertEqual(credits.shelf_telemetry({"netherShelf": value}), {})
+            trace = dict(tick=77, reason="bend_started", visits=2, pending=True, nextPhase=0)
+            campaign = dict(netherShelf=dict(trace, origin=[1, 2, 3], route=[[0, 1, 2]]))
+            self.assertEqual(credits.shelf_telemetry(campaign), dict(netherShelf=trace))
+            native.assert_not_called()
+
     def test_no_new_events_probes_or_location_fields(self):
         trace = dict(apron=True, height=8, maxRise=6, shoreAttempts=11, reason="no_shore",
                      attempts=0, pathLength=0, offset=1, retreat=False, reached=False, repeats=5)
