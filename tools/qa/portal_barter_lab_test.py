@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 import portal_barter_lab as lab
 
@@ -436,6 +437,69 @@ class RangedWithdrawal(unittest.TestCase):
                 continue
             with self.subTest(error=error), self.assertRaises(RuntimeError):
                 bow.verify(score, 16 if error == "ammo_mismatch" else 15, 8.)
+
+
+class FastForward(unittest.TestCase):
+    @staticmethod
+    def fast(rows):
+        return [dict(r, speed=dict(rate=100, multiplier=5), seconds=r["tick"]/100,
+                     hostTick=r["tick"]+2, gameTick=r["tick"]) for r in rows]
+
+    def test_native_and_host_receipt_clocks(self):
+        for case, rows in [("west", trace()), ("resupply", supply_trace()),
+                           ("withdrawal", withdrawal_trace())]:
+            with self.subTest(case=case):
+                normal = lab.verify(case, rows, [1])
+                self.assertNotIn("speed", normal)
+                score = lab.verify(case, self.fast(rows), [1])
+                ticks = rows[-1]["tick"] - rows[0]["tick"]
+                self.assertEqual(score["gameTicks"], ticks)
+                self.assertEqual(score["gameSeconds"], ticks/20)
+                self.assertEqual(score["effectiveTPS"], 100)
+                self.assertLessEqual(score["maxSampleGapTicks"], 28)
+                self.assertEqual(score["pickups"], normal["pickups"])
+
+    def test_rejects_clock_gaps_or_inconsistent_speed(self):
+        for change in [dict(speed=None), dict(speed=dict(rate=60, multiplier=3)),
+                       dict(gameTick=None), dict(hostTick=126), dict(tick=124, gameTick=124)]:
+            rows = self.fast(trace())
+            rows[4].update(change)
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                lab.verify("west", rows, [1])
+
+    def test_speed_confirmation_precedes_input_cursors(self):
+        trial = object.__new__(lab.Passage)
+        trial.cancelled = lambda: False
+        trial.proc, trial.case = object(), "west"
+        calls = []
+        def ctl(name):
+            calls.append(name)
+            if name == "input-log":
+                raise RuntimeError("stop before handoff")
+            return {"last":0}
+        def speed(native):
+            self.assertIs(native, lab.mq.call)
+            calls.append("speed")
+            return dict(rate=100, multiplier=5)
+        with patch.object(lab, "owns_control", return_value=True), patch.object(lab, "report"), \
+                patch.object(trial, "guard"), patch.object(lab.mq, "ctl", side_effect=ctl), \
+                patch("qa_speed.accelerate", side_effect=speed):
+            with self.assertRaisesRegex(RuntimeError, "stop before handoff"):
+                trial.fight(15)
+        self.assertEqual(calls, ["speed", "events", "input-log"])
+
+    def test_audit_failure_propagates_before_campaign(self):
+        trial = object.__new__(lab.Passage)
+        trial.cancelled = lambda: False
+        trial.proc, trial.case = object(), "west"
+        with patch.object(lab, "owns_control", return_value=True), patch.object(lab, "report"), \
+                patch.object(trial, "guard"), patch.object(lab.mq, "ctl", return_value={"last":0}), \
+                patch.object(lab.mq, "call", return_value={}) as native, \
+                patch("qa_speed.accelerate", return_value=dict(rate=100, multiplier=5)), \
+                patch.object(lab, "audit", side_effect=RuntimeError("Unexpected input")):
+            with self.assertRaisesRegex(RuntimeError, "Unexpected input"):
+                trial.fight(15)
+        native.assert_called_once_with("mineagent.bridge_status")
 
 
 if __name__ == "__main__":

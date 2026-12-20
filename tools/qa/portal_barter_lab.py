@@ -19,9 +19,14 @@ during the pre-rod hunt. Neither a bow use nor a blaze kill proves a bow kill.
 Supplied linked gates, tools, boots and (except chain/withdrawal) powder. No gold currency, destination
 hint, generated loot or commands while playing. The empty control has no
 merchant. A real non-pearl reward is a trade, never an eye completion.
+MINEAGENT_QA_TPS opts into local fast-forward before handoff. Seconds
+remain wall time. Accelerated receipts use native inventory snapshot ticks;
+a sampling gap invalidates the run even when a server statistic matches.
 """
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import math
 import os
 import re
@@ -297,7 +302,44 @@ def chain_evidence(rows):
                 minimumHealth=min(r["hp"] for r in rows))
 
 
+def accelerated_timing(rows):
+    speed = rows[0].get("speed")
+    if speed is None:
+        check(all("speed" not in row for row in rows), "Unexpected speed change")
+        return {}
+    check(isinstance(speed, dict) and type(speed.get("rate")) is int
+          and speed["rate"] > 20 and type(speed.get("multiplier")) is int
+          and speed["multiplier"]*20 == speed["rate"], "Invalid speed")
+    maximum = 0
+    previous = None
+    for row in rows:
+        check(row.get("speed") == speed and type(row.get("gameTick")) is int
+              and type(row.get("hostTick")) is int and row["tick"] == row["gameTick"]
+              and row["gameTick"] >= 0 and row["hostTick"] >= 0, "Missing speed receipt")
+        if previous is not None:
+            check(row["seconds"] >= previous["seconds"], "Wall clock moved backwards")
+            gap = row["gameTick"] - previous["gameTick"]
+            check(gap >= 0, "Game clock moved backwards")
+            if row["dim"] == previous["dim"]:
+                maximum = max(maximum, gap)
+        previous = row
+    elapsed = rows[-1]["seconds"] - rows[0]["seconds"]
+    ticks = rows[-1]["gameTick"] - rows[0]["gameTick"]
+    check(ticks > 0 and math.isfinite(elapsed) and elapsed > 0, "No measured interval")
+    return dict(speed=speed, gameTicks=ticks, gameSeconds=ticks/20,
+                effectiveTPS=round(ticks/elapsed, 2), maxSampleGapTicks=maximum)
+
+
 def verify(case, rows, transitions):
+    timing = accelerated_timing(rows)
+    if timing:
+        # Preserve all host-based checks, including the minimum appraisal
+        # wait. Either clock can invalidate an accelerated receipt.
+        verify_passage(case, [dict(r, tick=r["hostTick"]) for r in rows], transitions)
+    return {**verify_passage(case, rows, transitions), **timing}
+
+
+def verify_passage(case, rows, transitions):
     d, target = CASES[case]
     check(len(transitions) == 1 and rows[0]["dim"] == OVER and rows[-1]["dim"] == NETHER,
           "Portal crossing missing")
@@ -506,6 +548,20 @@ class Passage(Arrival):
         check(inventory(mq.call("game.get_state")) == expected, "Wrong kit or supplied currency")
 
     def fight(self, seconds):
+        from qa_speed import accelerate
+        check(not self.cancelled() and owns_control(self.proc, LAB), "Lost disposable client")
+        self.guard(OVER)
+        speed = accelerate(mq.call)
+        if speed:
+            self.guard(OVER)
+            report("speed", case=self.case, speed=speed)
+        # At high rates the four independent control-socket reads can
+        # consume a full sampling period. Overlap only passive reads;
+        # native calls remain serial and the audit joins before acting.
+        with (ThreadPoolExecutor(max_workers=3) if speed else nullcontext()) as pool:
+            self.measure(seconds, speed, pool)
+
+    def measure(self, seconds, speed, pool):
         self.playing = True
         rows, transitions = [], []
         bow = BowEvidence() if self.ranged else None
@@ -515,16 +571,24 @@ class Passage(Arrival):
         while True:
             check(not self.cancelled(), "Interrupted")
             check(owns_control(self.proc, LAB), "Lost disposable client")
-            host = mq.ctl("state")
-            client = mq.ctl("status")
+            if pool:
+                state = pool.submit(mq.ctl, "state")
+                info = pool.submit(mq.ctl, "status")
+                history = pool.submit(audit, cursors, transitions, itinerary=((OVER, NETHER),))
+                bridge = mq.call("mineagent.bridge_status")
+                host, client = state.result(), info.result()
+                history.result()
+            else:
+                host = mq.ctl("state")
+                client = mq.ctl("status")
+                bridge = mq.call("mineagent.bridge_status")
+                audit(cursors, transitions, itinerary=((OVER, NETHER),))
             server = client["server"]
-            bridge = mq.call("mineagent.bridge_status")
             check(host["world"] == "FleetLab" and host["dimension"] in (OVER, NETHER)
                   and host["gamemode"] == "survival" and server["address"] == "local"
                   and server["players"] == [server["name"]] == ["CourseQA2"]
                   and bridge["instance"] == LAB and bridge["epoch"] == self.epoch,
                   "Changed world, player or bridge")
-            audit(cursors, transitions, itinerary=((OVER, NETHER),))
             check(time.monotonic()-began < seconds, "Trial timeout")
             if not bridge["inWorld"] or not host.get("player") or server["dimension"] != host["dimension"]:
                 check(rows and rows[-1]["dim"] == OVER and bridge.get("player") in (None, "", "CourseQA2"),
@@ -545,6 +609,9 @@ class Passage(Arrival):
                        action=(status.get("lastResult") or {}).get("action"), screen=host["screen"],
                        drops=[(e["name"],e["pos"]) for e in game["entities"] if e["type"] == "minecraft:item"],
                        completed=bool(status.get("complete") and not status["active"]))
+            if speed:
+                check(type(game.get("tick")) is int and not host["paused"], "Missing running game clock")
+                row.update(speed=speed, hostTick=host["ticks"], gameTick=game["tick"], tick=game["tick"])
             if self.case in HUNTS:
                 check(not game.get("inLava") and not game.get("creative") and not host["paused"],
                       "Unsafe fortress trial")
@@ -569,7 +636,8 @@ class Passage(Arrival):
                     or (not self.trader and row["dim"] == NETHER and row["pos"][2] >= 32 and inv["gold_ingot"])):
                 break
             check(status["active"], "Premature campaign exit")
-            time.sleep(.05)
+            if not speed:
+                time.sleep(.05)
         # Trial.stop issues an agent-origin control socket wait. Avoid
         # recording that command during the audited cancellation window.
         audit(cursors, transitions, itinerary=((OVER, NETHER),))
