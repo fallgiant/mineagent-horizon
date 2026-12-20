@@ -16,6 +16,7 @@ import argparse
 import gzip
 import json
 import math
+import os
 from pathlib import Path
 import secrets
 import struct
@@ -36,6 +37,36 @@ LAB_ROOT = Path.home()/".local/state/horizon-mineagent/credits-lab"
 def emit(event, **data):
     print(json.dumps(dict(event=event, seconds=round(time.monotonic()-START, 2),
                           instance=INSTANCE, **data), separators=(",", ":")), flush=True)
+
+
+class StallRecorder:
+    """Save one native timeline per stationary episode, at most three per lab."""
+    def __init__(self):
+        self.key = None
+        self.remaining = 3
+
+    def observe(self, state, observed, campaign, counts):
+        tick = observed.get("tick")
+        pos = state["player"].get("block_pos")
+        if (not self.remaining or not campaign["active"] or campaign["complete"]
+                or state["screen"] != "playing" or observed.get("combat") != "idle"
+                or type(tick) is not int or not pos):
+            self.key = None
+            return None
+        key = (state["dimension"], tuple(pos), campaign["steps"], dict(counts))
+        if key != self.key or tick < self.last:
+            self.key, self.start, self.saved = key, tick, False
+        self.last = tick
+        if self.saved or tick - self.start < 3000:
+            return None
+        self.saved = True
+        self.remaining -= 1
+        try:
+            receipt = native("mineagent.incident_save", reason="stationary-campaign")
+            return bool(receipt.get("saved"))
+        except Exception:
+            # A failed recorder request cannot decide a trial or trigger retries.
+            return False
 
 
 def survey_receipt(campaign, previous, fluid="lava"):
@@ -558,6 +589,7 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
     last_cast = None
     last_survey = last_water = None
     heartbeat = 0.0
+    stalls = StallRecorder() if lab_game_dir is not None and os.getenv("MINEAGENT_QA_INCIDENTS") else None
     picks = PickTelemetry()
     deadline = time.monotonic()+seconds
     started = False
@@ -603,7 +635,9 @@ def run(seconds, seed=None, *, lab_game_dir=None, recovery=False, fast_start=Fal
                 threats = sorted((e for e in observed.get("entities", []) if e.get("hostile")
                                   and e.get("distance", 99) <= 16), key=lambda e: e["distance"])[:8]
                 inventory = control("inventory")
-                emit("campaign", **retreat_telemetry(observed, campaign), threats=[{k: e.get(k) for k in ("type", "distance", "pos", "health")}
+                incident = stalls.observe(state, observed, campaign, inventory["counts"]) if stalls else None
+                emit("campaign", **({"stallIncident": incident} if incident is not None else {}),
+                     **retreat_telemetry(observed, campaign), threats=[{k: e.get(k) for k in ("type", "distance", "pos", "health")}
                                           for e in threats], combat=observed.get("combat"), navigation={k: nav.get(k) for k in (
                          "state", "task", "replans", "allowBreak", "allowPlace", "lastReason", "next", "blocksBroken", "index", "pathLength", "planning", "searchExpanded")},
                      agentTimingUs=state.get("agentTimingUs"), agentTimingDetail=state.get("agentTimingDetail"),
