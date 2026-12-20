@@ -76,6 +76,10 @@ impl Coverage {
             if p.dist_sqr(f) >= 25
                 && !self.shelf_turns.iter().any(|&(q, _)| q.dist_sqr(p) < 25)
                 && landing(s, w, p)
+                // The final approach can be perpendicular to the original
+                // bearing. A pad screened by a cliff on that side would
+                // fail its return check after the last turn.
+                && open_turn_from(s, w, p, via[&p].bottom_center())
             {
                 let mut path = VecDeque::from([p]);
                 let mut q = p;

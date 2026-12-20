@@ -326,7 +326,11 @@ fn near_piglin(s: &Snapshot, to: BlockPos, segment: bool) -> bool {
 // Require a reversible level run back and a separate way onward, including
 // right-angle turns. The normal route validator checks the approach itself.
 fn open_turn(s: &Snapshot, w: &dyn BlockView, q: BlockPos) -> bool {
-    let arrival = q.bottom_center().sub(s.pos);
+    open_turn_from(s, w, q, s.pos)
+}
+
+fn open_turn_from(s: &Snapshot, w: &dyn BlockView, q: BlockPos, from: Vec3) -> bool {
+    let arrival = q.bottom_center().sub(from);
     let mut back = false;
     let mut onward = false;
     for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
