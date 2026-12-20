@@ -346,6 +346,18 @@ impl Packing {
             };
             surplus.then_some((it.count, slot))
         }).min().map(|(_,slot)| slot).or_else(|| surface_tail(args, s, free))
+            // A full deep pack can have six reserved scaffold stacks and
+            // a second, partial decorative stone stack. Keep the full
+            // matching stack and apply the same strict dry throw as spoil.
+            .or_else(|| (probe && full_stacks(s,"cobbled_deepslate") >= 3
+                && full_stacks(s,"cobblestone") >= 3).then(|| {
+                (9..36).filter_map(|index| {
+                    let it = s.item(index)?;
+                    (regular(it) && it.count < 64
+                        && matches!(it.short(), "diorite" | "granite" | "andesite" | "tuff")
+                        && full_stacks(s,it.short()) > 0).then_some((it.count,index))
+                }).min().map(|(_,index)| index)
+            }).flatten())
             .or_else(|| (nether && free == 0).then(|| nether_tail(args, s, false)).flatten())?;
         // At the stone/deepslate transition a seven-item tail can be the
         // only space for the very next drop. Preserve both receiving stacks
@@ -1379,6 +1391,25 @@ mod tests {
             assert_eq!(s.count("stone_pickaxe"),2);
             assert_eq!(s.count("wooden_pickaxe"),1);
         }
+    }
+
+    #[test]
+    fn full_probe_can_release_only_a_duplicate_decorative_tail() {
+        let (mut s, args) = plateau_inventory();
+        s.pos.y = 20.;
+        s.inventory[12] = Some(Item::new("dirt", 35));
+        s.inventory[16] = Some(Item::new("snowball", 9));
+        s.inventory[35] = Some(Item::new("snowball", 16));
+        let pick = |s: &Snapshot| Packing::default().spoil_candidate(&args,s,0,false);
+        assert_eq!(pick(&s), Some((18,true)));
+        for index in [9, 13, 17] {
+            let mut less = s.clone();
+            less.inventory[index].as_mut().unwrap().count = 63;
+            assert_eq!(pick(&less), None);
+        }
+        assert_eq!(Packing::default().spoil_candidate(&args,&s,1,false), None);
+        s.inventory[18].as_mut().unwrap().enchantments.push(("minecraft:unbreaking".into(),1));
+        assert_eq!(pick(&s), None);
     }
 
     #[test]
