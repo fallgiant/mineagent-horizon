@@ -196,10 +196,14 @@ pub(super) fn bypass(s: &Snapshot, world: &dyn BlockView) -> Option<Vec<Move>> {
         || !s.on_ground
         || start.y >= 48
         || !return_path::safe(s, world, start)
+        // A gravel seam above a solid cap blocks the same vertical
+        // return as an aquifer. Leave its support intact, move laterally
+        // and require both rising steps to clear the seam completely.
         || !(2..=5).any(|h| {
-            world
-                .block(start.offset(0, h, 0))
-                .is_some_and(|b| b.is_water())
+            let p = start.offset(0, h, 0);
+            world.block(p).is_some_and(|b| b.is_water()
+                || h >= 3 && b.id == "gravel" && b.falls
+                    && world.block(p.down()).is_some_and(|cap| stable(&cap)))
         })
     {
         return None;
@@ -335,6 +339,32 @@ pub(super) fn retain_aquifer(s: &Snapshot, w: &dyn BlockView, m: &Move) -> bool 
 mod tests {
     use super::*;
     use crate::sim::{GridWorld, Sim};
+    #[test]
+    fn bypass_keeps_support_under_a_buried_gravel_cap() {
+        let mut sim = Sim::new(GridWorld::flat(), crate::geom::Vec3::new(0.5, -39., 0.5));
+        sim.give(0, "diamond_pickaxe", 1);
+        let mut s = sim.snapshot();
+        s.integrated = true;
+        let f = s.feet();
+        let w = &mut sim.world;
+        w.set(f, "air");
+        w.set(f.up(), "air");
+        assert!(bypass(&s, w).is_none());
+        for x in -1..=3 {
+            for z in -1..=2 {
+                w.set(f.offset(x, 3, z), "gravel");
+            }
+        }
+        let route = bypass(&s, w).expect("verified dry exit around gravel");
+        assert_eq!(route.last().unwrap().to.y, f.y + 2);
+        for m in &route {
+            assert!(retain_aquifer(&s, w, m));
+            assert!(m.breaks.iter().all(|p| !w.block(p.up()).unwrap().falls));
+        }
+        w.set(route[0].to.up().up(), "gravel");
+        assert!(!retain_aquifer(&s, w, &route[0]));
+    }
+
     #[test]
     fn flooded_gallery_returns_around_two_bends_without_opening_the_ceiling() {
         // A spent handle supply beneath a dripstone lake. The straight lanes
