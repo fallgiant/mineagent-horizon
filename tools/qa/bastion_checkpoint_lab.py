@@ -284,6 +284,10 @@ def run_cases(version, cases, gold, seconds, require_eye, cancelled, trial_type)
                     report("measured", **trial.metrics)
             finally:
                 shutdown(proc, LAB)
+                # This game is disposable. Collect completed incident bundles
+                # after the writer exits, including on failed trial audits.
+                from qa_incidents import retain
+                retain(game)
             check(proc.returncode == 0 and not cancelled(), "Unclean shutdown or interrupted")
         finally:
             course.NAME, mq.RUN = previous

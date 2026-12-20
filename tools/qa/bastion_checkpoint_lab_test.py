@@ -1,6 +1,9 @@
 import unittest
 from collections import Counter
-from unittest.mock import patch
+from unittest.mock import patch, Mock
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 import bastion_checkpoint_lab as lab
 
@@ -198,6 +201,51 @@ class CheckpointTests(unittest.TestCase):
             trial = lab.Arrival("test", "stable", 4, None, lambda:False)
             with self.assertRaises(RuntimeError):
                 trial.run(20)
+
+
+class DisposableIncidents(unittest.TestCase):
+    def setUp(self):
+        self.cache = Path(self.enterContext(TemporaryDirectory())).resolve()
+        (self.cache/"horizon-resources.json").touch()
+        self.proc = SimpleNamespace(returncode=None)
+        self.trial = Mock()
+        self.trial.metrics = dict(eye=False)
+        self.enterContext(patch.multiple(lab.course, CACHE=self.cache, RESOURCES=self.cache,
+                                       private_display=Mock(), build=Mock(), copy_world=Mock(),
+                                       launch=Mock(return_value=self.proc), wait_course=Mock()))
+        self.enterContext(patch.object(lab.mq, "INSTANCE", lab.LAB))
+        self.enterContext(patch.multiple(lab, guard=Mock(), report=Mock(),
+                                       shutdown=Mock(side_effect=self.stop)))
+        self.dest = self.cache / "saved"
+        self.enterContext(patch.dict("os.environ", MINEAGENT_QA_INCIDENTS=str(self.dest)))
+
+    def stop(self, proc, name):
+        self.assertEqual(name, lab.LAB)
+        self.game = lab.course.launch.call_args.args[0]
+        incident = self.game / "mineagent" / "incidents" / "interruption"
+        incident.mkdir(parents=True)
+        (incident/"incident.json").write_text('{"shutdown":true}')
+        proc.returncode = 0
+
+    def assert_retained(self):
+        self.assertFalse(self.game.exists())
+        files = list(self.dest.glob("qa-*/interruption/incident.json"))
+        self.assertEqual([f.read_text() for f in files], ['{"shutdown":true}'])
+
+    def run_trial(self):
+        lab.run_cases("test", ["withdrawal"], 0, 90, False, lambda: False,
+                      Mock(return_value=self.trial))
+
+    def test_saved_before_temp_cleanup(self):
+        self.run_trial()
+        self.assert_retained()
+
+    def test_failed_audit_retains_but_still_fails(self):
+        self.trial.run.side_effect = RuntimeError("Rejected input")
+        with self.assertRaisesRegex(RuntimeError, "Rejected input"):
+            self.run_trial()
+        self.assert_retained()
+        self.assertNotIn("verdict", [a.args[0] for a in lab.report.call_args_list])
 
 
 if __name__ == "__main__":
