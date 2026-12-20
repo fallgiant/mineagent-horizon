@@ -882,6 +882,21 @@ fn straight_run(s: &Snapshot, world: &dyn BlockView, m: &Move, next: &Move) -> b
     })
 }
 
+// Check beyond the landing and on either shoulder. A submerged bottom
+// is not a safe runout, even when the lava itself is only one block deep.
+fn exposed_ascent(world: &dyn BlockView, m: &Move) -> bool {
+    let dx = m.to.x - m.from.x;
+    let dz = m.to.z - m.from.z;
+    [(dx, dz), (-dz, dx), (dz, -dx)].into_iter().any(|(x, z)| {
+        for depth in 1..=3 {
+            let Some(b) = world.block(m.to.offset(x, -depth, z)) else { return true; };
+            if b.dangerous || b.unsafe_floor || b.is_lava() { return true; }
+            if b.standable() { return false; }
+        }
+        true
+    })
+}
+
 fn walk(s: &Snapshot, world: &dyn BlockView, m: &Move, c: &mut Controls, escape: bool) {
     let target = m.to.bottom_center();
     let to = target.sub(s.pos);
@@ -905,6 +920,25 @@ fn walk(s: &Snapshot, world: &dyn BlockView, m: &Move, c: &mut Controls, escape:
         MoveKind::Ascend => {
             c.jump = s.on_ground && aligned && horizontal < 1.3 || s.in_water
                 || world.block(m.from).is_some_and(|b| b.climbable);
+            // The sprint impulse can persist into a one-block ascent even
+            // when the route disabled sprint. Aiming back at the landing
+            // after passing its center leaves too little time to brake.
+            if matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether")
+                && !s.in_water && !s.in_lava && m.to.y == m.from.y + 1
+                && (s.on_ground && c.jump && s.sprinting || !s.on_ground && s.pos.y >= target.y)
+                && exposed_ascent(world, m)
+            {
+                if s.on_ground {
+                    c.jump = false;
+                    c.sneak = true;
+                    c.forward = 0.;
+                    c.sprint = false;
+                } else {
+                    // Only after clearing the lip. Earlier braking can
+                    // strand a normal walk jump against the vertical face.
+                    super::precision::jump(s, m, c);
+                }
+            }
         }
         MoveKind::Parkour => super::precision::jump(s, m, c),
         MoveKind::Pillar => c.forward = 0.0,
@@ -997,6 +1031,45 @@ mod tests {
         walk(&s, &sim.world, &m, &mut escape, true);
         assert!(escape.forward > 0. && escape.sneak && !escape.sprint);
         assert!(crate::geom::view_vector(escape.yaw.unwrap(), 0.).z < -0.99);
+    }
+
+    #[test]
+    fn exposed_nether_ascent_sheds_sprint_and_brakes_before_the_edge() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for side in [false, true] {
+                let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+                let mut s = sim.snapshot();
+                s.dimension = "minecraft:the_nether".into();
+                let axis = Vec3::new(dx as f64, 0., dz as f64);
+                s.yaw = yaw_of(axis);
+                s.sprinting = true;
+                let m = Move { from:s.feet(), to:s.feet().offset(dx,1,dz), kind:MoveKind::Ascend,
+                    breaks:vec![], cost:1., sprint:false, place:None };
+                sim.world.set(m.to.down(), "warped_nylium");
+                let input = |s: &Snapshot, w: &GridWorld| {
+                    let mut c = Controls::idle();
+                    walk(s, w, &m, &mut c, false);
+                    c
+                };
+                assert!(input(&s, &sim.world).jump);
+                if side {
+                    sim.world.set(m.to.offset(-dz,-1,dx), "lava");
+                } else {
+                    for h in 1..=4 { sim.world.set(m.to.offset(dx,-h,dz), "air"); }
+                }
+                let stop = input(&s, &sim.world);
+                assert!(stop.sneak && !stop.jump && !stop.moving());
+                s.sprinting = false;
+                assert!(input(&s, &sim.world).jump);
+                s.on_ground = false;
+                s.pos = m.to.bottom_center().sub(axis.scale(0.25)).add(Vec3::new(0.,0.15,0.));
+                s.vel = axis.scale(0.24).add(Vec3::new(0.,0.14,0.));
+                let brake = input(&s, &sim.world);
+                assert!(brake.forward < 0. && !brake.sprint && !brake.jump);
+                s.vel = axis.scale(0.01);
+                assert!(input(&s, &sim.world).forward > 0.);
+            }
+        }
     }
 
     #[test]
