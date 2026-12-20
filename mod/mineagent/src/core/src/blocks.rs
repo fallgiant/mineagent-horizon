@@ -121,7 +121,7 @@ fn prop<'a>(props: &'a str, key: &str) -> Option<&'a str> {
 
 const NO_COLLISION_SUFFIX: &[&str] = &[
     "_sapling", "_flower", "_tulip", "_button", "_pressure_plate", "_carpet", "_torch", "_sign", "_banner",
-    "_coral", "_coral_fan", "_mushroom", "_rail", "_roots", "_vines", "_bush",
+    "_coral", "_coral_fan", "_mushroom", "_rail", "_vines", "_bush",
 ];
 const NO_COLLISION: &[&str] = &[
     "air", "cave_air", "void_air", "short_grass", "tall_grass", "grass", "fern", "large_fern", "dead_bush",
@@ -133,6 +133,10 @@ const NO_COLLISION: &[&str] = &[
     "cobweb", "water", "lava", "bubble_column", "nether_portal", "end_portal", "pink_petals", "leaf_litter",
     "moss_carpet", "pale_moss_carpet", "small_dripleaf", "cave_vines", "cave_vines_plant", "firefly_bush",
     "short_dry_grass", "tall_dry_grass", "bush", "wildflowers",
+    // These occupy the walking cell, never the supporting floor. Avoid
+    // matching all *_roots: mangrove roots have full collision.
+    "nether_sprouts", "crimson_roots", "warped_roots", "crimson_fungus", "warped_fungus",
+    "twisting_vines_plant", "weeping_vines_plant",
 ];
 const DANGEROUS: &[&str] = &[
     "lava", "fire", "soul_fire", "magma_block", "cactus", "sweet_berry_bush", "powder_snow", "campfire",
@@ -264,7 +268,8 @@ pub fn classify(state: &str) -> BlockInfo {
         fluid,
         dangerous,
         unsafe_floor: matches!(id, "magma_block" | "campfire" | "soul_campfire" | "powder_snow" | "pointed_dripstone"),
-        climbable: matches!(id, "ladder" | "vine" | "scaffolding" | "twisting_vines" | "weeping_vines" | "cave_vines"),
+        climbable: matches!(id, "ladder" | "vine" | "scaffolding" | "twisting_vines" | "weeping_vines" | "cave_vines"
+            | "twisting_vines_plant" | "weeping_vines_plant" | "cave_vines_plant"),
         hardness: hardness(id),
         falls: matches!(id, "sand" | "red_sand" | "gravel" | "suspicious_sand" | "suspicious_gravel")
             || id.ends_with("_concrete_powder"),
@@ -332,6 +337,23 @@ mod tests {
         assert!(!classify("minecraft:bedrock").breakable());
         assert!(classify("minecraft:magma_block").unsafe_floor);
         assert!(classify("minecraft:gravel").falls);
+    }
+    #[test]
+    fn vegetation_cannot_support_an_ascent_but_stems_and_mangrove_roots_can() {
+        for id in ["nether_sprouts", "warped_roots", "crimson_roots", "hanging_roots",
+            "warped_fungus", "crimson_fungus", "twisting_vines[age=3]", "twisting_vines_plant",
+            "weeping_vines[age=1]", "weeping_vines_plant", "cave_vines_plant[berries=true]"]
+        {
+            let b = classify(&format!("minecraft:{id}"));
+            assert!(b.passable() && !b.standable() && !b.full(), "{id}");
+            assert_eq!(b.climbable, id.contains("vines"), "{id}");
+        }
+        for id in ["warped_nylium", "crimson_stem", "warped_stem", "warped_wart_block",
+            "nether_wart_block", "mangrove_roots[waterlogged=false]", "muddy_mangrove_roots"]
+        {
+            let b = classify(id);
+            assert!(b.full() && b.standable() && !b.passable(), "{id}");
+        }
     }
     #[test]
     fn low_hardness_netherrack_still_requires_a_pick() {

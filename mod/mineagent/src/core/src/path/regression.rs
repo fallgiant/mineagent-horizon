@@ -29,6 +29,40 @@ fn trench(w: &mut GridWorld, xs: std::ops::RangeInclusive<i32>, zs: std::ops::Ra
     }
 }
 
+// A warped-forest cliff had one nylium tile topped by sprouts. An
+// imaginary step here launches the player beyond the last solid block.
+#[test]
+fn nether_cliff_foliage_keeps_the_last_move_level_and_crouched() {
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        for plant in ["nether_sprouts", "warped_fungus", "crimson_fungus", "twisting_vines_plant"] {
+            let mut w = GridWorld::flat();
+            w.ground = 0;
+            let from = p(0, 0);
+            let to = from.offset(dx, 0, dz);
+            w.set(from.down(), "warped_nylium");
+            w.set(to.down(), "warped_nylium");
+            w.set(to, plant);
+            w.set(to.offset(dx, -32, dz), "lava");
+            let ctx = PathContext { allow_break:false, allow_place:false, allow_parkour:false,
+                allow_sprint:false, allow_water:false, ..PathContext::new(&w, &bt) };
+            let mut neighbours = Vec::new();
+            ctx.neighbours(from, &mut neighbours);
+            assert!(!neighbours.iter().any(|m| m.to == to.up()), "{plant}");
+            let route = plan(&ctx, from, &Goal::Block(to), 64);
+            assert!(route.complete && route.moves.len() == 1, "{plant}");
+            assert_eq!(route.moves[0].kind, MoveKind::Traverse);
+            let sim = Sim::new(w, from.bottom_center());
+            let mut s = sim.snapshot();
+            s.dimension = "minecraft:the_nether".into();
+            s.yaw = crate::geom::yaw_of(to.bottom_center().sub(s.pos));
+            let mut nav = Navigator::default();
+            nav.start(Goal::Block(to), walk_only());
+            let c = nav.tick(&s, &sim.world);
+            assert!(c.sneak && c.forward > 0. && !c.jump && !c.sprint, "{plant}");
+        }
+    }
+}
+
 #[test]
 fn bridge_length_is_limited_by_inventory() {
     let mut w = GridWorld::flat();
