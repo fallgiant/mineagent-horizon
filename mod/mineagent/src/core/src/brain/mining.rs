@@ -1,5 +1,5 @@
 use super::*;
-use crate::interact::exposed_hit;
+use crate::interact::{clear_pick_in_reach, exposed_hit};
 use crate::progression::obsidian;
 use crate::path::moves::Region;
 use crate::snapshot::Crosshair;
@@ -16,9 +16,10 @@ pub(super) struct Search {
     deferred: VecDeque<Deferred>,
 }
 
-// A failed pin remains a solid obstacle. Suppress only that exact block
-// as a break candidate for a subsequent plan, never alter the live world.
+// Failed pins retain their real collision and state. A blocked row is
+// specific to the stance, so moving off that tile reopens the crop.
 struct Deferred {
+    stance: BlockPos,
     pos: BlockPos,
     id: String,
     dimension: String,
@@ -28,12 +29,15 @@ struct Deferred {
 pub(super) struct Survey<'a> {
     world: &'a dyn BlockView,
     deferred: &'a VecDeque<Deferred>,
+    blocked_row: Option<(BlockPos, &'a str)>,
 }
 
 impl BlockView for Survey<'_> {
     fn block(&self, p: BlockPos) -> Option<crate::blocks::BlockInfo> {
         let mut b = self.world.block(p)?;
-        if self.deferred.iter().any(|d| d.pos == p && d.id == b.id) {
+        if self.deferred.iter().any(|d| d.pos == p && d.id == b.id)
+            || self.blocked_row.is_some_and(|(f, id)| b.id == id && f.dist_sqr(p) <= 25)
+        {
             b.avoid_break = true;
         }
         Some(b)
@@ -107,6 +111,7 @@ impl Search {
             self.deferred.pop_front();
         }
         self.deferred.push_back(Deferred {
+            stance: s.feet(),
             pos,
             id,
             dimension: s.dimension.clone(),
@@ -118,11 +123,22 @@ impl Search {
         self.deferred.retain(|d| {
             d.until > s.millis
                 && d.dimension == s.dimension
+                && (d.stance == s.feet() || !field_crop(&d.id))
                 && world.block(d.pos).is_some_and(|b| d.id == b.id)
         });
+        // Seven distinct pins in a village row outlasted the per-pin
+        // cooldown. After three local failures from the same tile, let
+        // the planner move on instead of cycling through the whole row.
+        let f = s.feet();
+        let blocked_row = self.deferred.iter().rev().find(|last| {
+            field_crop(&last.id) && self.deferred.iter().filter(|d|
+                d.id == last.id && d.stance == f && f.dist_sqr(d.pos) <= 25
+            ).take(3).count() == 3
+        }).map(|last| (f, last.id.as_str()));
         Survey {
             world,
             deferred: &self.deferred,
+            blocked_row,
         }
     }
 
@@ -402,6 +418,70 @@ fn timber_sidestep(s: &Snapshot, w: &dyn BlockView, t: BlockPos) -> Option<Block
         .min_by_key(|p| p.dist_sqr(t))
 }
 
+fn field_crop(id: &str) -> bool {
+    matches!(id, "wheat" | "carrots" | "potatoes" | "beetroots" | "melon" | "hay_block")
+}
+
+// Aim above the nearer row for full-height produce. Keep short plants
+// inside their selection shape. The live pick must still match the pin.
+fn field_aim(w: &dyn BlockView, eye: Vec3, t: BlockPos) -> Option<Vec3> {
+    let h = match w.block(t)?.id.as_str() {
+        "wheat" if w.state_string(t)?.contains("age=7") => 0.9,
+        "melon" | "hay_block" => 0.9,
+        "carrots" | "potatoes" | "beetroots" => 0.4,
+        _ => return None,
+    };
+    let hit = t.bottom_center().add(Vec3::new(0., h, 0.));
+    clear_pick_in_reach(w, eye, t, hit, 4.2).then_some(hit)
+}
+
+// Tall grass can fill the eye cell; a nearer crop can also intercept the
+// centre ray. Walk up to three level cells to a clear, closer picking
+// stance. Do not jump on farmland, break the obstruction or change pins.
+fn field_sidestep(s: &Snapshot, w: &dyn BlockView, t: BlockPos) -> Option<BlockPos> {
+    let f = s.feet();
+    if !s.on_ground || s.in_water || s.in_lava || s.on_fire || f.y != t.y
+        || !w.block(t).is_some_and(|b| field_crop(&b.id) && b.breakable())
+        || !w.block(t.up()).is_some_and(|b| b.is_air())
+    {
+        return None;
+    }
+    let plant = |p| w.block(p).is_some_and(|b| b.passable() && (field_crop(&b.id)
+        || matches!(b.id.as_str(), "short_grass" | "tall_grass" | "fern" | "large_fern")));
+    if !plant(s.eye().block())
+        && !matches!(s.crosshair, Some(Crosshair::Block { pos, .. }) if pos != t && plant(pos))
+    {
+        return None;
+    }
+    let mut best = None;
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        for n in 1..=3 {
+            let p = f.offset(dx * n, 0, dz * n);
+            if p == t || !w.block(p.down()).is_some_and(|b| b.full() && b.standable()
+                && !b.falls && b.fluid == crate::blocks::Fluid::None)
+                || ![p, p.up()].into_iter().all(|q| w.block(q).is_some_and(|b|
+                    b.passable() && b.fluid == crate::blocks::Fluid::None))
+                || s.entities.iter().any(|e| e.alive && e.short_kind() != "item"
+                    && crate::geom::Aabb::entity(p.bottom_center(), 0.6, 1.8).intersects(&e.aabb()))
+            {
+                break;
+            }
+            let distance = p.dist_sqr(t);
+            let eye = p.bottom_center().add(Vec3::new(0., 1.62, 0.));
+            if distance <= 5 && distance < f.dist_sqr(t)
+                && w.block(p).is_some_and(|b| b.is_air())
+                && (p.x.min(t.x)..=p.x.max(t.x)).all(|x| (p.z.min(t.z)..=p.z.max(t.z)).all(|z|
+                    w.block(BlockPos::new(x, p.y + 1, z)).is_some_and(|b| b.is_air())))
+                && field_aim(w, eye, t).is_some_and(|hit| distance <= 2 || hit.y > t.y as f64 + 0.8)
+            {
+                let key = (distance, n, p);
+                if best.is_none_or(|old| key < old) { best = Some(key); }
+            }
+        }
+    }
+    best.map(|(_, _, p)| p)
+}
+
 pub(super) fn aim(s: &Snapshot, world: &dyn BlockView, t: BlockPos, hit: Vec3) -> Controls {
     let mut c = Controls {
         active: true,
@@ -508,6 +588,7 @@ impl Brain {
             } else {
                 (t, hit)
             };
+            let hit = field_aim(world, s.eye(), face).unwrap_or(hit);
             let controls = aim(s, world, face, hit);
             if controls.attack_hold || controls.pitch.is_none() {
                 self.mining.missed_pick = None;
@@ -520,7 +601,9 @@ impl Brain {
                     _ => 1,
                 };
                 if misses == 2 && face == t
-                    && let Some(stand) = timber_sidestep(s, world, t)
+                    && let Some((stand, event)) = timber_sidestep(s, world, t)
+                        .map(|p| (p, "timber_pick_obstructed"))
+                        .or_else(|| field_sidestep(s, world, t).map(|p| (p, "field_pick_obstructed")))
                 {
                     let settings = NavSettings {
                         allow_break: false, allow_place: false, allow_parkour: false,
@@ -529,7 +612,7 @@ impl Brain {
                     };
                     self.mining.missed_pick = None;
                     self.nav.start(Goal::Any(vec![Goal::Block(stand)]), settings);
-                    self.trace("timber_pick_obstructed", Json::obj()
+                    self.trace(event, Json::obj()
                         .with("target",t.arr()).with("stand",stand.arr()));
                     return self.nav.tick(s, world);
                 }
@@ -859,6 +942,118 @@ mod tests {
             world.set(p,id);
             assert_eq!(timber_sidestep(&s,&world,t),None,"{id}");
         }
+    }
+
+    #[test]
+    fn field_pick_leaves_tall_grass_for_the_same_wheat_pin_in_every_rotation() {
+        // B6 sat inside both grass halves with a short grass buffer
+        // between it and a bare tile on the edge of the wheat row.
+        for (dx, dz) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+            let f = sim.pos.block();
+            let stand = f.offset(2 * dx, 0, 2 * dz);
+            let t = stand.offset(dz, 0, -dx);
+            sim.world.set(f, "tall_grass[half=lower]");
+            sim.world.set(f.up(), "tall_grass[half=upper]");
+            sim.world.set(f.offset(dx, 0, dz), "short_grass");
+            sim.world.set(t, "wheat[age=7]");
+            sim.world.set(t.down(), "farmland[moisture=7]");
+            let mut b = start(&sim, "wheat", false);
+            for _ in 0..2 {
+                let mut s = sim.snapshot();
+                s.crosshair = Some(Crosshair::Block { pos: f.up(), face: [0, 1, 0] });
+                let c = b.navigate(&s, &sim.world);
+                assert!(!c.attack_hold && !c.jump && !c.use_click);
+                sim.apply(&c);
+            }
+            assert!(b.nav.goal.as_ref().is_some_and(|g| g.is_in_goal(stand)));
+            assert!(!b.nav.settings.allow_break && !b.nav.settings.allow_place);
+            assert!(matches!(b.nav_task, Some(NavTask::Mine { target: Some(p), .. }) if p == t));
+            // Sim's solid-block ray ignores plants. Replay a client pick
+            // on the target only once navigation reaches the open tile.
+            let mut swung = false;
+            for _ in 0..40 {
+                let mut s = sim.snapshot();
+                let clear = s.feet() == stand;
+                let pos = if clear { t } else { f.up() };
+                s.crosshair = Some(Crosshair::Block { pos, face: [0, 1, 0] });
+                let c = b.navigate(&s, &sim.world);
+                assert!(!c.jump && !c.attack_click && !c.use_click);
+                if c.attack_hold {
+                    assert!(clear);
+                    swung = true;
+                    break;
+                }
+                sim.apply(&c);
+            }
+            assert!(swung, "did not reacquire wheat from {stand:?}");
+            assert_eq!(sim.broken, 0);
+        }
+    }
+
+    #[test]
+    fn field_pick_rejects_unsafe_lanes_and_keeps_crop_height_in_shape() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let f = sim.pos.block();
+        let stand = f.offset(-2, 0, 0);
+        let lane = f.offset(-1, 0, 0);
+        let t = stand.offset(-2, 0, 0);
+        sim.world.set(f.up(), "tall_grass[half=upper]");
+        sim.world.set(lane, "short_grass");
+        sim.world.set(t, "wheat[age=7]");
+        sim.world.set(t.offset(1, 0, 0), "wheat[age=7]");
+        let s = sim.snapshot();
+        assert_eq!(field_sidestep(&s, &sim.world, t), Some(stand));
+        for (p, id) in [(lane, "water"), (lane.down(), "air"), (lane.down(), "gravel"),
+            (stand, "lava"), (stand.up(), "stone"), (stand.down(), "farmland"),
+            (t, "oak_log"), (t.offset(1, 1, 0), "tall_grass[half=upper]")]
+        {
+            let mut w = sim.world.clone();
+            w.set(p, id);
+            assert_eq!(field_sidestep(&s, &w, t), None, "{id}");
+        }
+        let eye = stand.bottom_center().add(Vec3::new(0., 1.62, 0.));
+        for (id, height) in [("wheat[age=7]", 0.9), ("potatoes[age=7]", 0.4),
+            ("carrots[age=7]", 0.4), ("beetroots[age=3]", 0.4)]
+        {
+            sim.world.set(t, id);
+            assert_eq!(field_aim(&sim.world, eye, t).unwrap().y, t.y as f64 + height);
+        }
+    }
+
+    #[test]
+    fn field_retries_exhaust_the_local_row_then_reopen_after_movement_or_expiry() {
+        let mut sim = Sim::new(GridWorld::flat(), Vec3::new(0.5, 64., 0.5));
+        let mut s = sim.snapshot();
+        let f = s.feet();
+        let mut search = Search::default();
+        let next = f.offset(4, 0, 1);
+        let other = f.offset(3, 0, 2);
+        let far = f.offset(7, 0, 0);
+        sim.world.set(next, "wheat[age=7]");
+        sim.world.set(other, "carrots[age=7]");
+        sim.world.set(far, "wheat[age=7]");
+        for n in 1..=3 {
+            let pin = f.offset(n, 0, 1);
+            sim.world.set(pin, "wheat[age=7]");
+            search.defer(&s, pin, "wheat".into());
+            s.millis += 2600;
+            let view = search.survey(&s, &sim.world);
+            assert_eq!(view.block(next).unwrap().avoid_break, n == 3);
+            assert!(!view.block(other).unwrap().avoid_break);
+            assert!(!view.block(far).unwrap().avoid_break);
+            assert!(sim.world.block(next).unwrap().breakable());
+        }
+        let stone = f.down();
+        search.defer(&s, stone, "stone".into());
+        assert!(search.survey(&s, &sim.world).block(next).unwrap().avoid_break);
+        s.pos.x += 1.;
+        let view = search.survey(&s, &sim.world);
+        assert!(!view.block(next).unwrap().avoid_break);
+        assert!(view.block(stone).unwrap().avoid_break);
+        search.defer(&s, next, "wheat".into());
+        s.millis += 15_000;
+        assert!(search.survey(&s, &sim.world).block(next).unwrap().breakable());
     }
 
     #[test]
