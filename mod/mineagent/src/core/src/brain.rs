@@ -11,6 +11,7 @@ mod mission;
 mod mining;
 mod packing;
 mod prospect;
+mod ghast;
 pub(crate) use prospect::cave_exposure;
 mod reclaim;
 mod shore;
@@ -93,6 +94,7 @@ pub struct Brain {
     trace: VecDeque<Json>,
     pending_inventory: VecDeque<InvOp>,
     idle_grid_since: Option<u64>,
+    ghast_track: Option<(u64, i32, Vec3)>,
     pending_chat: VecDeque<String>,
     last: Option<Snapshot>,
     watch_seq: u64,
@@ -248,6 +250,7 @@ impl Brain {
             trace: VecDeque::new(),
             pending_inventory: VecDeque::new(),
             idle_grid_since: None,
+            ghast_track: None,
             packing: Default::default(),
             pending_chat: VecDeque::new(),
             last: None,
@@ -868,6 +871,7 @@ impl Brain {
     }
 
     pub fn stop_all(&mut self, reason: &str) {
+        self.ghast_track = None;
         self.nav.stop();
         self.nav_task = None;
         self.flight=None;
@@ -1091,6 +1095,14 @@ impl Brain {
                     self.event("area_clear_air_loop", st);
                 }
             }
+        }
+        // A large fireball can arrive during a campaign wait or while
+        // burning. Only an otherwise empty dry burn may yield a reflex tick.
+        if (reflex.is_none() || self.reflexes.active == Some(crate::reflex::Hazard::Fire)
+            && reflex.as_ref().is_some_and(ghast::dry_wait))
+            && let Some(c) = self.ghast_defense(s, world)
+        {
+            return c;
         }
         if let Some(mut c) = reflex {
             // Dry burning in the Nether can otherwise own every tick until
