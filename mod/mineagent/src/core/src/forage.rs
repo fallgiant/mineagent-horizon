@@ -17,6 +17,7 @@ mod fields;
 pub(crate) mod fish;
 mod frontier;
 mod herds;
+mod poultry;
 pub(crate) mod rabbit;
 mod trees;
 pub(crate) use trees::canopy_matches;
@@ -628,16 +629,9 @@ impl Forage {
             && s.players.iter().all(|(id,_)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
             && !s.entities.iter().any(|e| e.is_player || e.short_kind() == "player")
             && s.inventory.iter().take(36).filter(|it| it.is_none()).count() >= 4
-            && s.count("cobblestone") + s.count("cobbled_deepslate") + s.count("blackstone") >= 8
-            && let Some(recipe) = workshop::find_recipe(s,"furnace")
-            && recipe.ingredients.len() == 8 && recipe.result_count == 1
+            && poultry::funded_furnace(s)
         {
-            let mut stone = std::collections::BTreeMap::new();
-            for it in s.inventory.iter().take(36).flatten().filter(|it|
-                matches!(it.short(),"cobblestone"|"cobbled_deepslate"|"blackstone")) {
-                *stone.entry(it.id.clone()).or_insert(0) += it.count;
-            }
-            return workshop::can_craft(recipe,&stone);
+            return true;
         }
         s.count("furnace") > 0 || (self.allow_kitchen
             && matches!(s.dimension.as_str(), "minecraft:overworld" | "overworld")
@@ -678,7 +672,7 @@ impl Forage {
         {
             return false;
         }
-        hunt_candidates(s, w, 0.0..=5.0, self.can_cook_chicken(s))
+        self.field_chicken(s, w, false).is_some_and(|e| e.pos.distance_sqr(s.pos) <= 25.) || hunt_candidates(s, w, 0.0..=5.0, self.can_cook_chicken(s))
             .into_iter().take(8).any(|(e, _, _)|
                 line_of_sight(w, s.eye(), e.eye()) && approach(s, w, e.pos))
     }
@@ -704,6 +698,12 @@ impl Forage {
         }
         let kitchen = self.can_cook_chicken(s);
         if self.next_chicken(s,w).is_some() || hunt(s, w, kitchen, false).is_some() {
+            return true;
+        }
+        if self.field_chicken(s, w, true).is_some() {
+            if s.inventory.iter().take(36).filter(|slot| slot.is_none()).count() == 1 {
+                self.cover_probe = Some(s.tick);
+            }
             return true;
         }
         // A herd can enter the entity feed and disappear again during a
@@ -1381,8 +1381,13 @@ impl Forage {
     pub(crate) fn kitchen_pickup(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Action> {
         let source = self.source.as_mut()?;
         let before = source.chicken_before?;
+        // Keep the fresh-drop baseline through this single local hunt.
+        // A feather pickup cannot satisfy the missing raw chicken.
+        let local_meal = before == 0 && self.chicken_trip == Some((source.tick, 0, true))
+            && s.health >= 10. && s.food >= 9 && s.tick.checked_sub(source.tick).is_some_and(|t| t <= 120)
+            && quiet_shelf(s, w, source.at);
         if !self.allow_kitchen || !s.integrated || s.creative || s.dead || !s.in_world
-            || s.dimension != source.dimension || s.food < 15 || s.health < 14.
+            || s.dimension != source.dimension || !local_meal && (s.food < 15 || s.health < 14.)
             || s.in_water || s.in_lava || s.on_fire || s.hurt_time > 0 || s.damage_taken > 0.
             || s.vehicle.is_some() || s.gliding || s.using_item || s.menu.is_some() || s.screen_open
             || s.players.iter().any(|(id,_)| id.is_empty() || !same_id(id,&s.player_uuid))
@@ -1698,6 +1703,12 @@ impl Forage {
         }
         let can_cook = self.can_cook_chicken(s);
         let choice = hunt(s, w, can_cook, self.prefer_wool);
+        if !can_cook && choice.is_none_or(|(animal, _)| animal.pos.distance_sqr(s.pos) > 100.)
+            && let Some(bird) = self.field_chicken(s, w, false)
+        {
+            self.chicken_trip = Some((s.tick, 0, bird.pos.distance_sqr(s.pos) <= 25.));
+            return Some(self.hunt_order(s, bird, "chicken", 3));
+        }
         if choice.is_none_or(|(animal, _)| animal.pos.distance_sqr(s.pos) > 100.)
             && let Some(step) = self.round_cover(s, w, can_cook)
         {
@@ -1769,6 +1780,113 @@ mod tests {
 
     fn decision(s: &Snapshot, w: &GridWorld) -> Option<Action> {
         Forage::default().next(s, w)
+    }
+
+    fn wounded_return() -> (Forage, Snapshot, GridWorld) {
+        let (mut s, w) = fixture();
+        s.integrated = true;
+        s.health = 11.55;
+        s.food = 14;
+        s.air = 300;
+        s.inventory[..34].fill(Some(Item::new("tuff", 30)));
+        s.inventory[10..13].fill(Some(Item::new("cobblestone", 64)));
+        s.inventory[13..16].fill(Some(Item::new("cobbled_deepslate", 64)));
+        for (slot, item, n) in [(1,"stone_axe",1),(2,"iron_pickaxe",1),(17,"leaf_litter",6),
+            (24,"feather",1),(27,"crafting_table",1),(36,"iron_boots",1),(37,"iron_leggings",1),
+            (38,"iron_chestplate",1),(39,"iron_helmet",1)]
+        {
+            s.inventory[slot] = Some(Item::new(item,n));
+        }
+        s.inventory[1].as_mut().unwrap().damage = 129;
+        s.recipes = vec![crate::snapshot::RecipeInfo {
+            id:"minecraft:furnace".into(), result:"minecraft:furnace".into(), result_count:1,
+            width:3, height:3, ingredients:vec![vec!["minecraft:cobblestone".into()];8],
+        }].into();
+        s.entities = vec![EntityInfo {
+            width:0.4, height:0.7, health:Some(4.), pos:s.pos.add(Vec3::new(0.12,0.,2.29)),
+            ..entity("chicken",2,2)
+        }];
+        (Forage { allow_kitchen:true, ..Default::default() }, s, w)
+    }
+
+    #[test]
+    fn wounded_miner_can_stop_for_one_funded_bird_and_keep_the_drop_baseline() {
+        let (mut f, mut s, w) = wounded_return();
+        assert!(!f.can_cook_chicken(&s)); // Never permit a long pursuit.
+        assert!(f.hunt_available(&s,&w) && f.close_prey(&s,&w));
+        let (tool, args) = f.next(&s,&w).unwrap();
+        assert_eq!(tool,"combat.start_entity");
+        assert_eq!(args.s("uuid"),Some("2"));
+        assert_eq!(args.i("seconds"),Some(3));
+        assert!(!f.hunt_available(&s,&w));
+        s.tick+=4;
+        s.entities[0].health = Some(0.);
+        f.observe(&s);
+        assert_eq!(f.kitchen_pickup(&s,&w).unwrap().0,"game.get_state");
+        s.tick+=2;
+        s.inventory[24]=Some(Item::new("feather",2));
+        s.entities=vec![entity("item",3,2)];
+        let (tool, args)=f.kitchen_pickup(&s,&w).unwrap();
+        assert_eq!(tool,"baritone.goto");
+        assert_eq!(args.b("allowBreak"),Some(false));
+        s.inventory[34]=Some(Item::new("chicken",1));
+        assert!(f.kitchen_pickup(&s,&w).is_none());
+        assert!(f.next(&s,&w).is_none());
+        let args=Json::obj().with("goal","dragon").with("freshWorld",true).with("creditsRun",true)
+            .with("allowBreak",true).with("allowPlace",true).with("pinnedGather",true);
+        let events=crate::agent::EventStore::new("meal".into());
+        let plan=crate::progression::plan(&s,&w,&events,&args);
+        assert_eq!(plan.get("next").and_then(|n|n.get("arguments")).and_then(|a|a.s("item")),
+            Some("minecraft:furnace"),"{plan}");
+    }
+
+    #[test]
+    fn field_bird_resurvey_never_assumes_room_or_attacks_from_a_stale_approach() {
+        let (mut f, mut s, w) = wounded_return();
+        s.inventory[34]=Some(Item::new("andesite",42));
+        assert!(f.hunt_available(&s,&w));
+        assert!(!f.hunt_available(&s,&w));
+        assert!(f.next(&s,&w).is_none());
+        s.inventory[34]=None;
+        s.entities[0].pos=s.pos.add(Vec3::new(0.,0.,6.));
+        let (tool,args)=f.next(&s,&w).unwrap();
+        assert_eq!(tool,"baritone.goto");
+        assert_eq!(args.b("herdWalk"),Some(true));
+        assert_eq!(args.b("allowSprint"),Some(false));
+        assert!(f.next(&s,&w).is_none());
+        s.pos.z+=3.;
+        s.entities[0].custom_named=true;
+        assert!(f.next(&s,&w).is_none());
+        s.entities[0].custom_named=false;
+        assert_eq!(f.next(&s,&w).unwrap().0,"combat.start_entity");
+    }
+
+    #[test]
+    fn field_bird_needs_survival_margin_capacity_tools_and_live_recipe() {
+        for veto in ["slots","feathers","fuel","recipe","weapon","gear","distant","threat","drop",
+            "already_fed","injury","critical","denied","baby","offhand","pending","multiplayer"] {
+            let (mut f, mut s, mut w)=wounded_return();
+            match veto {
+                "slots"=>s.inventory[34]=Some(Item::new("dirt",1)),
+                "feathers"=>s.inventory[24]=Some(Item::new("feather",63)),
+                "fuel"=>s.inventory[17]=Some(Item::new("leaf_litter",1)),
+                "recipe"=>s.recipes=Default::default(),
+                "weapon"=>s.inventory[1].as_mut().unwrap().damage=130,
+                "gear"=>s.inventory[38]=None,
+                "distant"=>s.entities[0].pos.z+=10.,
+                "threat"=>s.entities.push(EntityInfo { hostile:true, ..entity("skeleton",4,13) }),
+                "drop"=>w.set(s.feet().offset(1,-1,1),"air"),
+                "already_fed"=>s.inventory[0]=Some(Item::new("apple",1)),
+                "injury"=>s.hurt_time=4,
+                "critical"=>s.health=4.,
+                "denied"=>f.allow_kitchen=false,
+                "baby"=>s.entities[0].width=0.2,
+                "offhand"=>s.inventory.swap(27,40),
+                "pending"=>s.inventory_pending=true,
+                _=>s.integrated=false,
+            }
+            assert!(f.field_chicken(&s,&w,false).is_none(),"{veto}");
+        }
     }
 
     #[test]
