@@ -191,13 +191,88 @@ fn surface(w: &dyn BlockView, p: BlockPos) -> bool {
     true
 }
 
+// Blackstone near a *cut* is still forbidden by ore_pin. A dry aisle
+// on top of intact masonry, however, can run alongside a two-high seam.
+// Restrict the walking exception to the exposed upper row. Every step
+// and the eventual pin must independently pass the live threat checks.
+fn approach_surface(s: &Snapshot, w: &dyn BlockView, p: BlockPos, ore: BlockPos) -> bool {
+    if surface(w, p) {
+        return true;
+    }
+    if !s.integrated
+        || s.creative
+        || !wearing(s)
+        || s.health < 16.
+        || s.food < 14
+        || s.damage_taken > 0.
+        || s.vehicle.is_some()
+        || s.vehicle_id.is_some()
+        || s.gliding
+        || s.inventory_pending
+        || ore.y != p.y + 1
+        || !w
+            .block(ore.down())
+            .is_some_and(|b| b.id == "nether_gold_ore")
+        || s.players
+            .iter()
+            .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+        || s.entities.iter().any(|e| {
+            e.is_player
+                || e.short_kind() == "player"
+                || e.alive
+                    && (e.fuse_lit
+                        || e.targeting_me
+                        || e.hostile && e.pos.distance_sqr(p.center()) <= 144.)
+        })
+    {
+        return false;
+    }
+    for (x, z) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let q = p.offset(x, 0, z);
+        if !w.block(q.down()).is_some_and(|b| {
+            b.full()
+                && b.standable()
+                && !b.falls
+                && !b.avoid_break
+                && !b.dangerous
+                && !b.unsafe_floor
+                && b.fluid == Fluid::None
+                && matches!(
+                    b.id.as_str(),
+                    "polished_blackstone_bricks" | "netherrack" | "basalt"
+                )
+        }) {
+            return false;
+        }
+        for v in [q, q.up()] {
+            if !w.block(v).is_some_and(|b| {
+                b.is_air()
+                    || q != p
+                        && b.full()
+                        && !b.falls
+                        && !b.avoid_break
+                        && !b.dangerous
+                        && !b.unsafe_floor
+                        && b.fluid == Fluid::None
+                        && matches!(
+                            b.id.as_str(),
+                            "blackstone" | "netherrack" | "basalt" | "nether_gold_ore"
+                        )
+            }) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 const MAX_STEPS: i32 = 8;
 
 // Validate the whole approach, but authorize only the next step. The sight
 // ray is for observation only. Actual mining always uses safe_ore at reach.
 fn approach(s: &Snapshot, w: &dyn BlockView, plan: &Json, p: BlockPos) -> Option<BlockPos> {
     if piglins_near(s, p)
-        || !surface(w, s.feet())
+        || !approach_surface(s, w, s.feet(), p)
         || !interact::clear_pick_in_reach(w, s.eye(), p, p.center(), 10.)
     {
         return None;
@@ -218,7 +293,7 @@ fn approach(s: &Snapshot, w: &dyn BlockView, plan: &Json, p: BlockPos) -> Option
             .into_iter()
             .map(|(x, z)| f.offset(x, 0, z))
             .find(|&q| {
-                if q == f || !surface(w, q) {
+                if q == f || !approach_surface(s, w, q, p) {
                     return false;
                 }
                 stance.pos = q.bottom_center();
@@ -599,7 +674,7 @@ impl Gold {
         if let Some(pin) = &previous {
             if pin.expected != f
                 || s.tick >= pin.until
-                || !surface(w, f)
+                || !approach_surface(s, w, f, pin.ore)
                 || !w.block(pin.ore).is_some_and(|b| b.id == "nether_gold_ore")
             {
                 self.retry_after = s.tick + 100;
@@ -1081,6 +1156,83 @@ mod tests {
         assert_eq!(tool, "baritone.mine");
         assert_eq!(args.get("observedAt"), Some(&p.arr().into()));
         assert!(safe_ore(&s, &w, p));
+    }
+
+    fn aisle() -> (Snapshot, GridWorld, Json, BlockPos) {
+        let (mut s, mut w, plan) = setup();
+        s.integrated = true;
+        s.inventory[0] = Some(Item::new("iron_pickaxe", 1));
+        s.inventory[1] = Some(Item::new(NUGGET, 5));
+        s.inventory[36] = Some(Item::new("golden_boots", 1));
+        let f = s.feet();
+        for z in -3..=5 {
+            for x in -1..=3 {
+                w.set(f.offset(x, -1, z), "polished_blackstone_bricks");
+            }
+            for h in 0..=1 {
+                w.set(f.offset(-1, h, z), "blackstone");
+                w.set(f.offset(1, h, z), "nether_gold_ore");
+            }
+        }
+        w.set(f.offset(1, 1, 0), "air"); // harvested one upper cell
+        w.set(f.offset(-2, 0, 0), "air");
+        w.set(f.offset(0, 0, -2), "crafting_table");
+        (s, w, plan, f.offset(1, 1, 1))
+    }
+
+    #[test]
+    fn unspent_upper_row_is_reachable_without_exposing_a_masonry_floor() {
+        let (mut s, mut w, plan, p) = aisle();
+        let f = s.feet();
+        w.set(f.offset(1, 1, -1), "air");
+        let mut gold = Gold::default();
+        let (tool, a) = gold.next(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "baritone.goto");
+        assert_eq!(a.b("allowBreak"), Some(false));
+        assert_eq!(a.b("allowPlace"), Some(false));
+        assert_eq!(a.i("z"), Some(1));
+        s.pos = f.offset(0, 0, 1).bottom_center();
+        s.tick += 8;
+        let (tool, a) = gold.next(&s, &w, &plan).unwrap();
+        assert_eq!(tool, "baritone.mine");
+        assert_eq!(a.get("observedAt"), Some(&p.arr().into()));
+        assert!(safe_ore(&s, &w, p));
+        assert!(!safe_ore(&s, &w, p.down()));
+        assert!(!surface(&w, s.feet()));
+        w.set(p.offset(1, 0, 0), "blackstone");
+        assert!(!safe_ore(&s, &w, p));
+    }
+
+    #[test]
+    fn aisle_never_licenses_unsafe_mining_or_trespass() {
+        for hazard in [
+            "player",
+            "piglin",
+            "lava",
+            "gilded_blackstone",
+            "no_armor",
+            "no_break",
+            "not_fresh",
+            "mob",
+        ] {
+            let (mut s, mut w, mut plan, p) = aisle();
+            w.set(s.feet().offset(1, 1, -1), "air");
+            match hazard {
+                "no_break" => plan.set("allowBreak", false),
+                "not_fresh" => plan.set("freshWorld", false),
+                "no_armor" => s.inventory[36] = None,
+                "player" | "piglin" | "mob" => s.entities.push(EntityInfo {
+                    kind: hazard.into(),
+                    alive: true,
+                    is_player: hazard == "player",
+                    hostile: hazard == "mob",
+                    pos: p.center().add(Vec3::new(6., 0., 0.)),
+                    ..Default::default()
+                }),
+                _ => w.set(s.feet().offset(-1, 0, 0), hazard),
+            }
+            assert!(Gold::default().next(&s, &w, &plan).is_none(), "{hazard}");
+        }
     }
 
     #[test]
