@@ -17,6 +17,7 @@ pub(in crate::endgame) struct Farm {
     bank_orders: u8,
     bank_walks: u8,
     bank_next: u64,
+    settled_arrow: Option<(i32, Vec3, u64)>,
     withdrawal: withdraw::Exit,
     next_angle: u64,
 }
@@ -307,6 +308,7 @@ impl Farm {
                             bank_orders: 0,
                             bank_walks: 0,
                             bank_next: 0,
+                            settled_arrow: None,
                             withdrawal: Default::default(),
                             next_angle: 0,
                         });

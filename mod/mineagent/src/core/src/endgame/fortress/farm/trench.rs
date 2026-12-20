@@ -132,7 +132,80 @@ pub(crate) fn stationary(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> boo
         && sight(w, s.eye(), e.eye(), None)
 }
 
+// A retreat can finish against the side of a portal. The origin
+// alone may have a frame instead of an open 3x3 apron. Exit away from
+// it, never along the portal plane or through an active portal cell.
+fn gate_out(w: &dyn BlockView, feet: BlockPos) -> Option<(i32, i32)> {
+    if !dry(w, feet) {
+        return None;
+    }
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let gate = feet.offset(-dx, 0, -dz);
+        let portal = |p| w.block(p).is_some_and(|b| b.id == "nether_portal");
+        if !w.block(gate.down()).is_some_and(|b| b.id == "obsidian")
+            || !(portal(gate) && portal(gate.up())
+                || w.block(gate).is_some_and(|b| b.id == "obsidian"))
+            || ![-1, 0, 1].into_iter().any(|side| {
+                let q = gate.offset(side * dz, 0, -side * dx);
+                portal(q) && portal(q.up()) && w.block(q.down()).is_some_and(|b| b.id == "obsidian")
+            })
+        {
+            continue;
+        }
+        if apron(w, feet.offset(dx, 0, dz)) {
+            return Some((dx, dz));
+        }
+    }
+    None
+}
+
+fn bank_leg(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<Step> {
+    checked_leg(s, w, p, false, |route| {
+        route.moves.len() <= 18
+            && route
+                .moves
+                .iter()
+                .all(|m| m.to.y == p.y && apron(w, m.to) && !near_piglin(s, m.to, false))
+    })
+}
+
 impl Farm {
+    // A fired arrow can remain in the deck throughout the rest of a watch.
+    // Only exempt a single immobile shaft witnessed on solid ground across
+    // multiple observations. Keep vetoing fires, other shots and motion.
+    fn clear_volley(&mut self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        let before = self.settled_arrow.take();
+        let mut shots = s.entities.iter().filter(|o| {
+            o.alive
+                && matches!(
+                    o.short_kind(),
+                    "small_fireball" | "fireball" | "arrow" | "spectral_arrow" | "trident"
+                )
+        });
+        let Some(a) = shots.next() else {
+            return true;
+        };
+        if shots.next().is_some()
+            || a.short_kind() != "arrow"
+            || a.targeting_me
+            || a.hostile
+            || !a.pos.is_finite()
+            || a.vel.length() != 0.
+            || a.pos.y - a.pos.y.floor() > 0.08
+            || !dry(w, a.pos.block())
+            || !w
+                .block(a.pos.block().down())
+                .is_some_and(|b| b.full() && !b.falls && !b.unsafe_floor)
+        {
+            return false;
+        }
+        let first = before
+            .filter(|(id, p, _)| *id == a.id && p.distance_sqr(a.pos) == 0.)
+            .map_or(s.tick, |(_, _, tick)| tick);
+        self.settled_arrow = Some((a.id, a.pos, first));
+        s.tick.saturating_sub(first) >= 10
+    }
+
     pub(in crate::endgame) fn trench(
         &mut self,
         s: &Snapshot,
@@ -160,10 +233,7 @@ impl Farm {
             || e.pos.distance_sqr(self.cage.center()) > 64.
             || e.pos.distance_sqr(s.pos) > 21. * 21.
             || !sight(w, s.eye(), e.eye(), None)
-            || !apron(w, s.feet())
-            || s.entities.iter().any(|o| {
-                o.alive && matches!(o.short_kind(), "small_fireball" | "fireball" | "arrow")
-            })
+            || !self.clear_volley(s, w)
         {
             return None;
         }
@@ -178,6 +248,15 @@ impl Farm {
                 return (self.bank_walks > 0 && stationary(s, w, e)).then(observe);
             }
         }
+        let feet = s.feet();
+        let exit = if apron(w, feet) {
+            None
+        } else {
+            if cooling || !wounded(e) || self.bank_walks != 0 || e.pos.distance_sqr(s.pos) < 144. {
+                return None;
+            }
+            Some(gate_out(w, feet)?)
+        };
         if !cooling && stationary(s, w, e) {
             let mut action = fight(s, "blaze", Some(&e.uuid), None)?;
             action
@@ -194,7 +273,6 @@ impl Farm {
         }
         self.bank_next = s.tick.saturating_add(20);
         let mut cells = Vec::new();
-        let feet = s.feet();
         let reach = if s.entity_reach > 0. {
             s.entity_reach.min(3.)
         } else {
@@ -206,7 +284,7 @@ impl Farm {
                 let eye = p.bottom_center().add(Vec3::new(0., 1.62, 0.));
                 let gap = e.aabb().distance_sqr(eye);
                 if gap > (reach - 0.18).powi(2)
-                    || p.dist_sqr(feet) > 18 * 18
+                    || p.dist_sqr(feet) > if exit.is_some() { 22 * 22 } else { 18 * 18 }
                     || !apron(w, p)
                     || !bank(w, p, e)
                     || !sight(w, eye, e.eye(), None)
@@ -226,13 +304,30 @@ impl Farm {
         }
         cells.sort_unstable();
         for (_, _, _, p) in cells.into_iter().take(3) {
-            if let Some(step) = checked_leg(s, w, p, false, |route| {
-                route.moves.len() <= 18
-                    && route
-                        .moves
-                        .iter()
-                        .all(|m| m.to.y == feet.y && apron(w, m.to) && !near_piglin(s, m.to, false))
-            }) {
+            let goal = if let Some((dx, dz)) = exit {
+                // Approach the target bank from its own side of any cage.
+                // Recompute the final action on arrival, with fresh threats.
+                let advance = dx * (p.x - feet.x) + dz * (p.z - feet.z);
+                if advance < 8 {
+                    continue;
+                }
+                let q = p.offset(-dx * (advance / 2), 0, -dz * (advance / 2));
+                if q.dist_sqr(feet) > 14 * 14
+                    || !apron(w, q)
+                    || e.pos.distance_sqr(q.bottom_center()) < 64.
+                {
+                    continue;
+                }
+                let mut preview = s.clone();
+                preview.pos = q.bottom_center();
+                if bank_leg(&preview, w, p).is_none() {
+                    continue;
+                }
+                q
+            } else {
+                p
+            };
+            if let Some(step) = bank_leg(s, w, goal) {
                 self.bank_walks += 1;
                 return Some(step);
             }
@@ -380,6 +475,115 @@ mod tests {
         }
         assert!(apron(&w, p));
         assert!(!stationary(&s, &w, &s.entities[0]));
+    }
+
+    #[test]
+    fn gate_retreat_checks_both_legs_before_a_wounded_trench_retry() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (mut s, _, mut farm) = approach();
+            let mut w = GridWorld::flat();
+            let cell = |across: i32, along: i32| {
+                BlockPos::new(across * dz + along * dx, 64, along * dz - across * dx)
+            };
+            let point = |across: f64, along: f64, y: f64| {
+                Vec3::new(
+                    0.5 + across * dz as f64 + along * dx as f64,
+                    y,
+                    0.5 + along * dz as f64 - across * dx as f64,
+                )
+            };
+            farm.cage = cell(-2, -2).up();
+            w.set(farm.cage.down(), "nether_bricks");
+            w.set(farm.cage, "spawner");
+            for x in -6..=6 {
+                for z in -11..=0 {
+                    w.set(cell(x, z).down(), "nether_bricks");
+                }
+                if x <= 0 {
+                    for z in 1..=4 {
+                        w.set(cell(x, z).down(), "lava");
+                    }
+                }
+            }
+            for x in -1..=2 {
+                w.set(cell(x, -20).down(), "obsidian");
+                for dy in 0..=2 {
+                    w.set(
+                        cell(x, -20).offset(0, dy, 0),
+                        if x == 0 || x == 1 {
+                            "nether_portal"
+                        } else {
+                            "obsidian"
+                        },
+                    );
+                }
+            }
+            s.tick = 1300;
+            s.pos = point(-0.81, -18.81, 64.);
+            s.entities[0].health = Some(5.);
+            s.entities[0].pos = point(-2.89, 1.03, 63.);
+            assert!(!apron(&w, s.feet()));
+            assert_eq!(gate_out(&w, s.feet()), Some((dx, dz)));
+            let mut breached = w.clone();
+            for x in -18..=18 {
+                breached.set(cell(x, -5).down(), "lava");
+            }
+            assert!(farm.trench(&s, &breached, None).is_none());
+            assert_eq!(farm.bank_walks, 0);
+            s.tick += 25;
+            for leg in 1..=2 {
+                let (tool, args) = farm.trench(&s, &w, None).expect("walk to verified bank");
+                assert_eq!(tool, "baritone.goto");
+                assert_eq!(args.b("allowBreak"), Some(false));
+                assert_eq!(args.b("allowPlace"), Some(false));
+                let q = BlockPos::new(
+                    args.i("x").unwrap() as i32,
+                    args.i("y").unwrap() as i32,
+                    args.i("z").unwrap() as i32,
+                );
+                assert!(apron(&w, q) && q.dist_sqr(s.feet()) <= 18 * 18);
+                assert_eq!(farm.bank_walks, leg);
+                s.pos = q.bottom_center();
+                s.tick += 70;
+            }
+            assert_eq!(farm.trench(&s, &w, None).unwrap().0, "combat.start_entity");
+            assert!(stationary(&s, &w, &s.entities[0]));
+        }
+    }
+
+    #[test]
+    fn embedded_arrow_needs_static_floor_evidence_and_never_masks_a_live_shot() {
+        let (mut s, mut w, mut farm) = approach();
+        s.entities.push(EntityInfo {
+            id: 68,
+            kind: "arrow".into(),
+            pos: Vec3::new(-2.74, 64.05, 0.43),
+            alive: true,
+            ..Default::default()
+        });
+        assert!(!farm.clear_volley(&s, &w));
+        s.tick += 10;
+        assert!(farm.clear_volley(&s, &w));
+        s.entities[1].pos.x += 0.03;
+        assert!(!farm.clear_volley(&s, &w));
+        s.tick += 10;
+        s.entities[1].vel.y = -0.01;
+        assert!(!farm.clear_volley(&s, &w));
+        s.entities[1].vel.y = 0.;
+        assert!(!farm.clear_volley(&s, &w));
+        s.tick += 10;
+        s.entities.push(EntityInfo {
+            id: 69,
+            kind: "small_fireball".into(),
+            alive: true,
+            ..Default::default()
+        });
+        assert!(!farm.clear_volley(&s, &w));
+        s.entities.pop();
+        assert!(!farm.clear_volley(&s, &w));
+        s.tick += 10;
+        w.set(s.entities[1].pos.block().down(), "lava");
+        assert!(!farm.clear_volley(&s, &w));
     }
 
     #[test]
