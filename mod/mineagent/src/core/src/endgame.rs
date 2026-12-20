@@ -26,7 +26,8 @@ type Step = (String, Json);
 // Include a small margin for the client eye estimate and one tick of
 // relative motion. Pitch alone leaves ground steering and jumps unchanged.
 pub(crate) fn avoid_traversal_gaze(s: &Snapshot, w: &dyn BlockView, c: &mut crate::snapshot::Controls) {
-    if !matches!(s.dimension.as_str(), "minecraft:the_end" | "the_end")
+    let nether = matches!(s.dimension.as_str(), "minecraft:the_nether" | "the_nether");
+    if !(nether || matches!(s.dimension.as_str(), "minecraft:the_end" | "the_end"))
         || !c.active || s.dead || s.creative || s.gliding || s.in_water || s.in_lava
         || s.vehicle.is_some() || s.using_item || s.screen_open
         || c.attack_click || c.attack_hold || c.use_click || c.use_hold || c.interact_entity.is_some()
@@ -49,8 +50,11 @@ pub(crate) fn avoid_traversal_gaze(s: &Snapshot, w: &dyn BlockView, c: &mut crat
                 let along = delta.dot(view);
                 along > 0. && delta.length() - along < 0.05
             };
+            // A descending turn may uncover the head before another
+            // observation. Don't require the previous frame's clear ray in
+            // warped forests. This only changes walking pitch, never aim.
             (conflict(d) || conflict(d.add(e.vel.sub(s.vel))))
-                && crate::combat::line_of_sight(w, eye, head)
+                && (nether || crate::combat::line_of_sight(w, eye, head))
         })
     };
     if risky(pitch) {
@@ -4701,7 +4705,36 @@ mod tests {
     }
 
     #[test]
-    fn predicted_eye_crossing_preserves_interactions_and_non_end_controls() {
+    fn warped_forest_downhill_turn_does_not_provoke_a_distant_enderman() {
+        use crate::snapshot::Controls;
+        let w = GridWorld::flat();
+        // Relative displacement at the two consecutive stare frames in
+        // the death recording, rotated to exercise every compass quadrant.
+        for turn in [0., 90., 180., 270.] {
+            for (x, z, yaw) in [(-11.94, -16.17, 145.01), (-11.85, -15.98, 141.08)] {
+                let mut s = player("the_nether");
+                let (sin, cos) = f64::from(turn).to_radians().sin_cos();
+                let mut e = mob("enderman", 1);
+                e.pos = s.pos.add(Vec3::new(x*cos-z*sin, -6., z*cos+x*sin));
+                let delta = e.pos.add(Vec3::new(0.,2.55,0.)).sub(s.eye());
+                s.entities.push(e);
+                let gap = |pitch| delta.length()-delta.dot(crate::geom::view_vector(yaw+turn,pitch));
+                assert!(gap(15.) < 0.025);
+                let mut c = Controls {active:true, yaw:Some(yaw+turn), pitch:Some(15.),
+                    forward:1., ..Default::default()};
+                avoid_traversal_gaze(&s,&w,&mut c);
+                assert!(gap(c.pitch.unwrap()) > 0.05);
+                assert_eq!((c.yaw,c.forward),(Some(yaw+turn),1.));
+                c.pitch = Some(15.);
+                c.attack_hold = true;
+                avoid_traversal_gaze(&s,&w,&mut c);
+                assert_eq!(c.pitch, Some(15.));
+            }
+        }
+    }
+
+    #[test]
+    fn predicted_eye_crossing_preserves_interactions_and_overworld_controls() {
         use crate::snapshot::Controls;
         let mut w = GridWorld::flat();
         w.ground = 40;
@@ -4730,12 +4763,10 @@ mod tests {
             avoid_traversal_gaze(&s,&w,&mut input);
             assert_eq!(input.pitch,Some(15.));
         }
-        for dim in ["minecraft:overworld","minecraft:the_nether"] {
-            s.dimension=dim.into();
-            let mut c=walk();
-            avoid_traversal_gaze(&s,&w,&mut c);
-            assert_eq!(c.pitch,Some(15.));
-        }
+        s.dimension="minecraft:overworld".into();
+        let mut c=walk();
+        avoid_traversal_gaze(&s,&w,&mut c);
+        assert_eq!(c.pitch,Some(15.));
         s.dimension="minecraft:the_end".into();
         s.entities[0].vel=Vec3::ZERO;
         let mut c=walk();
