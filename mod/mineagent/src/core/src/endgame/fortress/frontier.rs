@@ -3,6 +3,8 @@
 use super::*;
 use crate::path::MoveKind;
 use std::cell::Cell;
+mod bend;
+pub(super) use bend::Bend;
 
 const READ_LIMIT: usize = 16_384;
 
@@ -83,6 +85,31 @@ pub(super) fn route(s: &Snapshot, w: &dyn BlockView, to: BlockPos) -> Option<(Bl
     Some((p, step))
 }
 
+fn shelf_ready(s: &Snapshot) -> bool {
+    s.integrated
+        && s.in_world
+        && !s.creative
+        && !s.dead
+        && s.on_ground
+        && s.health >= 14.
+        && s.food >= 12
+        && !s.on_fire
+        && !s.in_lava
+        && !s.in_water
+        && s.hurt_time == 0
+        && s.damage_taken == 0.
+        && !s.screen_open
+        && !s.using_item
+        && s.vehicle.is_none()
+        && s.vehicle_id.is_none()
+        && s.pos.is_finite()
+        && s.dimension.trim_start_matches("minecraft:") == "the_nether"
+        && s.players
+            .iter()
+            .all(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&s.player_uuid))
+        && !s.entities.iter().any(|e| e.is_player)
+}
+
 impl Coverage {
     // A pursuit can finish beyond two bends with every nearby tile already
     // visited. A blaze indicates the hunt is still local, but its coordinates
@@ -145,28 +172,7 @@ impl Coverage {
         s: &Snapshot,
         w: &dyn BlockView,
     ) -> Option<(BlockPos, Step)> {
-        if !s.integrated
-            || !s.in_world
-            || s.creative
-            || s.dead
-            || !s.on_ground
-            || s.health < 14.
-            || s.food < 12
-            || s.on_fire
-            || s.in_lava
-            || s.in_water
-            || s.hurt_time > 0
-            || s.damage_taken > 0.
-            || s.screen_open
-            || s.using_item
-            || s.vehicle.is_some()
-            || !s.pos.is_finite()
-            || s.dimension.trim_start_matches("minecraft:") != "the_nether"
-            || s.players
-                .iter()
-                .any(|(id, _)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
-            || s.entities.iter().any(|e| e.is_player)
-        {
+        if !shelf_ready(s) {
             self.shelf_wait = None;
             return None;
         }
@@ -178,11 +184,16 @@ impl Coverage {
         if s.tick < retry {
             return None;
         }
-        self.shelf_wait = Some((f, s.tick.saturating_add(80), (phase + 1) % 4));
+        self.shelf_wait = Some((f, s.tick.saturating_add(80), (phase + 1) % 5));
         self.shelf_turns
             .retain(|&(_, t)| s.tick.checked_sub(t).is_some_and(|age| age < 1200));
         let probe = Probe(w, Cell::new(0));
         let w = &probe;
+        // After all four shifted grids failed, spend one probe on
+        // connected cardinal turns without relaxing diagonal clearance.
+        if phase == 4 {
+            return self.find_bend(s, w, f);
+        }
         let pad =
             |p: BlockPos| dry(w, p) && w.block(p.down()).is_some_and(|b| b.full() && !b.falls);
         let mut options = Vec::new();
@@ -248,6 +259,9 @@ impl Coverage {
         phase: u32,
     ) -> Option<(BlockPos, Step)> {
         let pending = self.pending.take();
+        if let Some(bend) = self.bend.take() {
+            return self.resume_bend(s, &Probe(w, Cell::new(0)), bend);
+        }
         if self.samples.len() < 6
             || !s.on_ground
             || s.health < 14.

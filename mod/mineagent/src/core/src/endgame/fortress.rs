@@ -20,6 +20,7 @@ pub(super) struct Coverage {
     next_pocket: u64,
     pocket_phase: usize,
     deck_retry: u64,
+    bend: Option<frontier::Bend>,
     shelf_wait: Option<(BlockPos, u64, u8)>,
     shelf_turns: std::collections::VecDeque<(BlockPos, u64)>,
 }
