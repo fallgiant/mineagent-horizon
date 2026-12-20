@@ -48,6 +48,48 @@ fn deck(w: &dyn BlockView, p: BlockPos) -> bool {
 }
 
 impl Endgame {
+    // Preserve a hard-won retreat through the next salvo. A generic
+    // exploration leg can otherwise run back into the firing lane before
+    // the shield warms up or the meal controller observes a safe gap.
+    pub(in crate::endgame) fn keep_blaze_gap(&mut self, s: &Snapshot, w: &dyn BlockView) -> bool {
+        if s.health >= 15. || s.food >= 18 {
+            self.blaze_rest = None;
+            return false;
+        }
+        if !s.integrated || !s.in_world || s.dead || s.creative || !s.on_ground
+            || s.dimension.trim_start_matches("minecraft:") != "the_nether"
+            || s.in_lava || s.in_water || s.on_fire || s.vehicle.is_some() || s.gliding
+            || s.offhand_cooldown || !s.offhand().is_some_and(|i| i.short() == "shield"
+                && i.count > 0 && i.durability_left().is_none_or(|n| n > 0))
+            || s.players.iter().any(|(id,_)| id.is_empty() || !id.eq_ignore_ascii_case(&s.player_uuid))
+            || !s.inventory.iter().take(36).flatten().any(|i| i.count > 0
+                && (i.short().starts_with("cooked_") || matches!(i.short(), "bread" | "golden_carrot" | "baked_potato")))
+            || !dry(w, s.feet())
+        {
+            return false;
+        }
+        let mut caster = None;
+        for e in s.entities.iter().filter(|e| e.alive && e.health != Some(0.)) {
+            if e.is_player || e.short_kind() == "player" || !e.pos.is_finite() { return false; }
+            let d = e.pos.distance_sqr(s.pos);
+            if e.short_kind() == "blaze" && d <= 48. * 48. {
+                if caster.is_some() || !(225.0..=1024.0).contains(&d)
+                    || !crate::combat::line_of_sight(w, s.eye(), e.eye())
+                { return false; }
+                caster = Some(e.id);
+            } else if e.short_kind() != "small_fireball"
+                && (e.targeting_me || e.fuse_lit || e.hostile && d <= 24. * 24.)
+            {
+                return false;
+            }
+        }
+        let Some(id) = caster else { return false; };
+        if self.blaze_rest.is_none_or(|(old, _)| old != id) {
+            self.blaze_rest = Some((id, s.tick));
+        }
+        self.blaze_rest.is_some_and(|(_, start)| s.tick.saturating_sub(start) < 240)
+    }
+
     // Only previously observed, still supported spawners may constrain a
     // post-hunt route. Do not scan hidden blocks for an unseen landmark.
     pub(crate) fn hunted_spawner(&self, w: &dyn BlockView) -> Option<BlockPos> {

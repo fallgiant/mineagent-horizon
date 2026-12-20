@@ -1112,6 +1112,7 @@ pub struct Endgame {
     fortress_hint: Option<BlockPos>,
     blaze_farm: Option<fortress::farm::Farm>,
     next_blaze_bow: u64,
+    blaze_rest: Option<(i32, u64)>,
     blaze_volley: Option<fortress::ranged::VolleyStart>,
     blaze_flank: Option<(String, u64, u8)>,
     next_cage_probe: u64,
@@ -3120,6 +3121,9 @@ impl Endgame {
     }
 
     fn acquire(&mut self, s: &Snapshot, w: &dyn BlockView, kind: &'static str) -> Option<Step> {
+        if kind == "blaze" && self.keep_blaze_gap(s, w) {
+            return Some(observe());
+        }
         if let Some(h) = self.hunt.as_mut().filter(|h| h.kind == kind)
             && let Some(step) = h.pickup(s, w)
         {
