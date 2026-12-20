@@ -84,6 +84,58 @@ fn route(s: &Snapshot, w: &dyn BlockView, to: BlockPos) -> Option<(BlockPos, Ste
 }
 
 impl Coverage {
+    // A pursuit can finish beyond two bends with every nearby tile already
+    // visited. A blaze indicates the hunt is still local, but its coordinates
+    // never choose the destination. Only return to masonry we walked on.
+    fn revisit_deck(
+        &mut self,
+        s: &Snapshot,
+        w: &dyn BlockView,
+        f: BlockPos,
+    ) -> Option<(BlockPos, Step)> {
+        if s.tick < self.deck_retry
+            || masonry(w, f.down())
+            || !s.entities.iter().any(|e| {
+                e.alive
+                    && !e.is_player
+                    && !e.custom_named
+                    && !e.tamed
+                    && e.short_kind() == "blaze"
+                    && e.health.is_none_or(|v| v > 0.)
+                    && e.pos.distance_sqr(s.pos) <= 32. * 32.
+            })
+        {
+            return None;
+        }
+        // Even a completely blocked return must leave the next probe's
+        // entire read budget available for an ordinary frontier search.
+        self.deck_retry = s.tick.saturating_add(160);
+        let mut decks: Vec<_> = self
+            .samples
+            .iter()
+            .rev()
+            .copied()
+            .filter(|&p| {
+                (36..=24 * 24).contains(&p.dist_sqr(f))
+                    && p.y.abs_diff(f.y) <= 3
+                    && masonry(w, p.down())
+                    && connected(w, p.down())
+                    && dry(w, p)
+                    && !exposed(s, p)
+                    && !piglin_exposure(s, p)
+            })
+            .collect();
+        decks.sort_by_key(|p| p.dist_sqr(f));
+        for target in decks.into_iter().take(3) {
+            if let Some((stop, step)) = route(s, w, target) {
+                self.pending = (stop != target).then_some((stop, target, s.tick));
+                self.deck_retry = s.tick.saturating_add(800);
+                return Some((stop, step));
+            }
+        }
+        None
+    }
+
     pub(in crate::endgame) fn escape(
         &mut self,
         s: &Snapshot,
@@ -127,6 +179,9 @@ impl Coverage {
             return None;
         }
         self.probe_tick = Some(s.tick);
+        if let Some(step) = self.revisit_deck(s, w, f) {
+            return Some(step);
+        }
         let mut options = Vec::new();
         for i in 0..16 {
             let angle = i as f64 * std::f64::consts::TAU / 16.;
@@ -251,6 +306,77 @@ mod tests {
             }
             assert!(coverage.escape(&s, &w, false, 2).is_none(), "{issue}");
             assert!(coverage.pending.is_none());
+        }
+    }
+
+    fn dogleg(dx: i32, dz: i32) -> (Snapshot, GridWorld, Coverage) {
+        let (mut s, mut w, coverage) = worn_lane(dx, dz);
+        let at = |x, y, z| s.feet().offset(x * dx - z * dz, y, x * dz + z * dx);
+        for x in 13..=16 {
+            for z in -2..=2 {
+                w.set(at(x, -1, z), "nether_bricks");
+            }
+        }
+        // The far blaze is behind the bends. No sight, attack or chase
+        // authorization follows from deciding to revisit the old deck.
+        for x in [3, 8] {
+            for z in -2..=2 {
+                if (x == 3 && z <= 0) || (x == 8 && z >= 0) {
+                    for y in 0..=3 {
+                        w.set(at(x, y, z), "basalt");
+                    }
+                }
+            }
+        }
+        s.entities.push(EntityInfo {
+            alive: true,
+            hostile: true,
+            kind: "minecraft:blaze".into(),
+            pos: at(28, 0, 0).bottom_center(),
+            ..Default::default()
+        });
+        (s, w, coverage)
+    }
+
+    #[test]
+    fn stale_frontier_can_retrace_a_known_deck_around_opposed_bends() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, -1), (0, 1)] {
+            let (mut s, w, mut coverage) = dogleg(dx, dz);
+            assert!(coverage.escape(&s, &w, false, 0).is_none());
+            let (dest, (tool, args)) = coverage.escape(&s, &w, true, 0).unwrap();
+            assert_eq!(dest, s.feet().offset(15 * dx, 0, 15 * dz));
+            assert_eq!(tool, "baritone.goto");
+            for k in [
+                "allowBreak",
+                "allowPlace",
+                "allowParkour",
+                "allowSprint",
+                "allowWater",
+            ] {
+                assert_eq!(args.b(k), Some(false));
+            }
+            s.tick += 100;
+            assert!(coverage.revisit_deck(&s, &w, s.feet()).is_none());
+        }
+    }
+
+    #[test]
+    fn retrace_rejects_unknown_decks_changed_routes_and_ambushes() {
+        for issue in ["unvisited", "removed", "lava", "hostile", "no_blaze"] {
+            let (mut s, mut w, mut coverage) = dogleg(1, 0);
+            let f = s.feet();
+            match issue {
+                "unvisited" => coverage.samples.retain(|p| p.x < 13),
+                "removed" => w.set(f.offset(15, -1, 0), "air"),
+                "lava" => {
+                    for z in -2..=2 {
+                        w.set(f.offset(6, -1, z), "lava");
+                    }
+                }
+                "hostile" => s.entities[0].pos = f.offset(8, 0, -1).bottom_center(),
+                _ => s.entities.clear(),
+            }
+            assert!(coverage.revisit_deck(&s, &w, f).is_none(), "{issue}");
         }
     }
 

@@ -15,6 +15,7 @@ pub(super) struct Coverage {
     last: Option<BlockPos>,
     pending: Option<(BlockPos, BlockPos, u64)>,
     probe_tick: Option<u64>,
+    deck_retry: u64,
 }
 
 impl Coverage {
