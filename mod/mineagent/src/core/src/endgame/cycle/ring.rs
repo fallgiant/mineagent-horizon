@@ -34,6 +34,7 @@ impl Turn {
             ),
         );
         self.to.clear_shift(w, from, to)
+            && !Endgame::cloud_blocks(s, from, to)
             && hazard(s, to, 24.).is_none()
             && !s
                 .entities
@@ -53,6 +54,7 @@ impl Turn {
             && s.damage_taken == 0.
             && s.hurt_time == 0
             && s.dragon_phase == Some(7)
+            && !s.entities.iter().any(|e| Endgame::incoming_fireball(s, e))
             && s.tick.saturating_sub(self.start) <= 26
             && self.to.clear(w)
             && Cycle::safe_site(s, w, self.to)

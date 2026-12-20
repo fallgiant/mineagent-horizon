@@ -1459,6 +1459,27 @@ impl Endgame {
         })
     }
 
+    // The neck extends a block behind the hostile head and is three
+    // blocks wide. A route that looks clear in 3D at the basin floor
+    // can climb directly into it on the rim. Check each horizontal
+    // segment, still permitting an escape from inside the margin.
+    fn clears_seated_jaw(s: &Snapshot, from: Vec3, to: Vec3) -> bool {
+        if !matches!(s.dragon_phase, Some(5..=7)) { return true; }
+        let Some(head) = s.entities.iter().find(|e|
+            e.alive && e.hostile && e.short_kind() == "ender_dragon") else { return true; };
+        let neck = head.id.checked_add(1).and_then(|id| s.entity(id)).filter(|e|
+            e.alive && !e.hostile && e.short_kind() == "ender_dragon"
+                && (2.99..=3.01).contains(&e.width) && (0.6..=1.4).contains(&e.pos.distance(head.pos)));
+        let delta = to.sub(from).horizontal();
+        [Some(head), neck].into_iter().flatten().all(|part| {
+            if part.pos.y > from.y.max(to.y) + 4.5 { return true; }
+            let offset = part.pos.sub(from).horizontal();
+            let t = (offset.dot(delta) / delta.length_sqr().max(0.001)).clamp(0., 1.);
+            let margin = (part.width * 0.5 + 2.).min(s.pos.sub(part.pos).horizontal_length());
+            offset.sub(delta.scale(t)).length() + 0.01 >= margin
+        })
+    }
+
     pub(crate) fn breath_dodge(&self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
         if !w.block(s.feet().down()).is_some_and(|b| matches!(b.id.as_str(), "end_stone" | "bedrock")) {
             return None;
@@ -1520,7 +1541,9 @@ impl Endgame {
                         && route.moves.iter().all(|m| {
                             let d = m.to.bottom_center().sub(s.pos).horizontal();
                             if Self::cloud_blocks(s, s.pos, m.to.bottom_center()) { return false; }
+                            let from = if m.from == s.feet() { s.pos } else { m.from.bottom_center() };
                             (!body || d.dot(away) >= -0.1 && d.dot(away) + 1. >= d.length() * 0.35
+                                && Self::clears_seated_jaw(s, from, m.to.bottom_center())
                                 && !s.entities.iter().any(|e| e.alive && e.hostile
                                     && e.short_kind()=="ender_dragon"
                                     && e.pos.distance(m.to.bottom_center()) + 0.25
@@ -5539,6 +5562,36 @@ mod tests {
         assert!(Endgame::default().volley(&s,&w,&plan).is_none());
         s.entities[0].vel.y = -0.05;
         assert!(Endgame::default().volley(&s,&w,&plan).is_some());
+    }
+
+    #[test]
+    fn seated_escape_checks_the_neck_even_when_the_head_is_clear() {
+        for turn in 0..4 {
+            let rotate = |mut p: Vec3| {
+                for _ in 0..turn { p = Vec3::new(-p.z, p.y, p.x); }
+                p
+            };
+            let (mut s,w,_) = ordinary_perch();
+            s.pos = rotate(Vec3::new(0.744,64.,1.925));
+            s.dragon_phase = Some(7);
+            s.entities[0].pos = rotate(Vec3::new(-1.124,67.098,6.509));
+            let into_jaw = rotate(Vec3::new(1.516,65.25,3.18));
+            let clear = rotate(Vec3::new(2.5,64.,1.5));
+            assert!(Endgame::clears_seated_jaw(&s,s.pos,into_jaw));
+            let mut neck = mob("ender_dragon",228);
+            neck.hostile = false;
+            neck.width = 3.;
+            neck.height = 3.;
+            neck.pos = rotate(Vec3::new(-0.741,67.098,5.585));
+            s.entities.push(neck);
+            assert!(!Endgame::clears_seated_jaw(&s,s.pos,into_jaw));
+            assert!(Endgame::clears_seated_jaw(&s,s.pos,clear));
+            let policy = Endgame { arena_hurt:Some((s.tick,s.feet())), ..Default::default() };
+            let (_,args) = policy.breath_dodge(&s,&w).expect("keep another escape");
+            assert_eq!(args.b("breathEscape"),Some(true));
+            s.pos = into_jaw;
+            assert!(Endgame::clears_seated_jaw(&s,s.pos,clear));
+        }
     }
 
     #[test]

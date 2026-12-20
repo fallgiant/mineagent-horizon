@@ -160,3 +160,79 @@ fn dynamic_danger_never_advances_the_inner_turn() {
         assert_eq!((c.uses, c.placed), (1, 1));
     }
 }
+
+// The second hit in trial 21 left an open two-step path. The existing
+// navigator could plan it but arena recovery claimed the handoff before
+// dispatch because it remembered the earlier damage from the bed.
+#[test]
+fn clear_turn_after_two_verified_hits_stays_in_cycle_despite_recent_damage() {
+    for (x, z) in [(0, 1), (1, 0), (0, -1), (-1, 0)] {
+        for side in [-1, 1] {
+            let (mut c, mut s, _, stage, to) = turn(x, z, side);
+            let (u, v) = (-z * side, x * side);
+            let center = BlockPos::new(0, 62, 0);
+            let mut old = c.site.unwrap();
+            old.foot = center.offset(-2 * x - 2 * u, 1, -2 * z - 2 * v);
+            old.head = old.foot.offset(-x, 0, -z);
+            let mut w = podium();
+            w.set(old.head, "air");
+            w.set(to.head, "air");
+            w.set(center.offset(-u, 0, -v), "fire");
+            w.set(center.offset(-u - x, 0, -v - z), "fire");
+            w.set(center.offset(2 * x - u, 0, 2 * z - v), "fire");
+            let at = |along: f64, across: f64, y: f64| {
+                center.bottom_center().add(Vec3::new(
+                    along * x as f64 + across * u as f64,
+                    y,
+                    along * z as f64 + across * v as f64,
+                ))
+            };
+            s.pos = at(1.42467, 0.24433, 0.);
+            s.entities[0].pos = at(6.0091, -1.62376, 3.098);
+            s.entities[1].pos = at(5.0853, -1.24099, 3.098);
+            s.entities[1].width = 3.;
+            s.entities[1].height = 3.;
+            c.placed = 2;
+            c.uses = 2;
+            c.confirmed = 2;
+            c.site = Some(old);
+            c.spent = Some(old);
+            c.use_tick = s.tick - 25;
+            c.pre = 1;
+            c.first = 1;
+            c.late_opening = None;
+            c.descent = Some(s.tick - 245);
+            c.first_perch = Some((s.tick - 28, 100));
+            assert!(c.growl_turn(&s, &w, old).is_some(), "{x} {z} {side}");
+            let mut policy = Endgame {
+                cycle: c,
+                arena_hurt: Some((s.tick - 20, s.feet())),
+                ..Default::default()
+            };
+            let start = s.tick;
+            loop {
+                let input = policy
+                    .cycle_tick(&s, &w, &stage)
+                    .expect("direct covered turn");
+                assert!(!input.jump && !input.sprint && !input.use_click);
+                assert!(policy.cycle.turn_step.is_none());
+                let impulse = crate::geom::view_vector(input.yaw.unwrap_or(0.), 0.)
+                    .scale(0.098 * input.forward as f64);
+                let velocity = s.vel.add(impulse);
+                let p = s.pos.add(velocity);
+                assert!(to.clear_shift(&w, s.pos, p));
+                s.pos = p;
+                s.vel = velocity.scale(0.546);
+                s.tick += 1;
+                policy.cycle.observe(&s, &w);
+                assert!(s.tick - start <= 26);
+                if policy.cycle.ring.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(policy.cycle.site.unwrap().foot, to.foot);
+            assert_eq!(policy.cycle.confirmed, 2);
+            assert!(policy.arena_hurt.is_some());
+        }
+    }
+}

@@ -1845,12 +1845,16 @@ impl Cycle {
             self.status = Some("mirroring_jaw");
             return Some(hold());
         }
+        // A small confirmed bed hit also sets the arena's recent-damage
+        // marker. Yielding to general navigation here can turn a two-step
+        // rotation into an eight-block retreat through the seated jaw.
+        // Prefer the fully checked inner turn even on a fire-free route.
+        if self.start_ring(s, w, site) {
+            return self.ring_input(s, w);
+        }
         if let Some((new_site, step)) = self.growl_turn(s, w, site) {
             self.turn_step = Some((s.tick, new_site, step));
             return None;
-        }
-        if self.start_ring(s,w,site) {
-            return self.ring_input(s,w);
         }
         let primed = self
             .fine_prep
