@@ -589,6 +589,27 @@ impl Speedcast {
         source(w, p, water) && (water || (solid(w, p.down()) && air(w, p.up())))
     }
 
+    // A lead for the reinforced edge policy, never a mining source.
+    // Only the first submerged cell may be replaced, against a known
+    // natural floor. A deeper or flowing column remains ineligible.
+    pub(crate) fn backing_material(s: &Snapshot, w: &dyn BlockView, p: BlockPos) -> Option<&'static str> {
+        if p.y >= 0 || s.feet().y != p.y + 1 || !s.integrated
+            || !source(w, p, false) || !source(w, p.down(), false)
+            || !w.block(p.down().down()).is_some_and(|b| b.full() && b.standable()
+                && !b.falls && !b.avoid_break && b.fluid == Fluid::None && matches!(b.id.as_str(),
+                    "stone" | "deepslate" | "tuff" | "granite" | "diorite" | "andesite"))
+            || !s.inventory.iter().take(36).flatten().any(|i|
+                matches!(i.short(), "diamond_pickaxe" | "netherite_pickaxe")
+                    && i.durability_left().is_some_and(|n| n >= 32))
+        {
+            return None;
+        }
+        ["cobbled_deepslate", "cobblestone"].into_iter().find(|&id| {
+            s.inventory.iter().take(36).flatten()
+                .any(|i| i.short() == id && i.count > 12 && i.plain_stack)
+        })
+    }
+
     // Use the dry frontier planner's bearing and recent terrain memory
     // independently of food trips. Herds must not pull a lake search back
     // to the same pasture. Preserve all threat signals for route checks.
@@ -1440,6 +1461,15 @@ fn route(
                             .or_else(|| cooling_shelf(s, w, bank, (a,b))) else { continue };
                         if cover == Cover::EdgeOnly && *compact_probes == 0 { continue; }
                         (bank.offset(a, 0, b), cover)
+                    }
+                    Purpose::CoolEdge | Purpose::CastOrCool
+                        if Speedcast::backing_material(s, w, p).is_some()
+                            && visible(s, w, p)
+                            && cooling_shelf(s, w, bank, (a, b)).is_some() =>
+                    {
+                        // Only the adjacent dry lip offers a top-face
+                        // pick on this floor. Recheck on arrival.
+                        (bank, Cover::CoolingOnly)
                     }
                     Purpose::CastFrame | Purpose::Departure => {
                         let Some(cover) = clean_bank(s, w, bank, (a, b)) else { continue };

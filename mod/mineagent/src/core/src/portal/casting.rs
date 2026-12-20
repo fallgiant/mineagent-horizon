@@ -8,6 +8,8 @@ use crate::{
     snapshot::Crosshair,
 };
 
+mod backing;
+
 const SIDES: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 
 fn source(w: &dyn BlockView, p: BlockPos, water: bool) -> bool {
@@ -115,8 +117,13 @@ fn water_stand(w: &dyn BlockView, p: BlockPos) -> bool {
 // the air cell over the lava. Deep pools would leave lava under a mined
 // block and are rejected even when the visible top layer looks solid.
 fn pour_site(s: &Snapshot, w: &dyn BlockView, lava: BlockPos, bank: BlockPos) -> bool {
+    safe_floor(w, lava.down()) && pour_lip(s, w, lava, bank)
+}
+
+// Shared geometric checks only. The actual water click always goes
+// through pour_site, including its independent solid-floor check.
+fn pour_lip(s: &Snapshot, w: &dyn BlockView, lava: BlockPos, bank: BlockPos) -> bool {
     if !source(w, lava, false)
-        || !safe_floor(w, lava.down())
         || !clear(w, lava.up())
         || !dry(w, bank)
         || occupied(s, bank)
@@ -312,7 +319,9 @@ fn choose(s: &Snapshot, w: &dyn BlockView, water: bool, pinned: Option<BlockPos>
 
 pub(crate) fn hint(s: &Snapshot, w: &dyn BlockView) -> Option<Json> {
     let water = !carried(s, "water_bucket");
-    let site = choose(s, w, water, None)?;
+    let Some(site) = choose(s, w, water, None) else {
+        return if water { None } else { backing::Run::find(s, w).map(|r| r.hint()) };
+    };
     Some(
         Json::obj()
             .with("kind", "cast_obsidian")
@@ -326,6 +335,7 @@ pub(crate) fn hint(s: &Snapshot, w: &dyn BlockView) -> Option<Json> {
 #[derive(Default)]
 pub(crate) struct Casting {
     active: Option<Run>,
+    backing: Option<backing::Run>,
     failed: Option<(BlockPos, u64)>,
 }
 
@@ -347,6 +357,18 @@ fn select(item: &str) -> Step {
 
 impl Casting {
     pub(crate) fn start(&mut self, s: &Snapshot, w: &dyn BlockView, plan: &Json) -> Option<Step> {
+        if plan.s("operation") == Some("support_pool") {
+            let run = backing::Run::find(s, w)?;
+            let fresh = run.hint();
+            if self.active.is_some() || self.backing.is_some()
+                || ["observedAt", "stand", "columns"].into_iter().any(|k| fresh.get(k) != plan.get(k))
+                || self.failed.is_some_and(|(p, t)| p == run.primary && s.tick < t)
+            {
+                return None;
+            }
+            self.backing = Some(run);
+            return self.resume(s, w);
+        }
         let water = match plan.s("operation")? {
             "fill_bucket" => true,
             "cool_pool" => false,
@@ -389,6 +411,15 @@ impl Casting {
     }
 
     pub(crate) fn resume(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
+        if let Some(mut run) = self.backing.take() {
+            let step = run.next(s, w);
+            if step.is_some() {
+                self.backing = Some(run);
+            } else if !run.primary_confirmed() {
+                self.failed = Some((run.primary, s.tick.saturating_add(200)));
+            }
+            return step;
+        }
         let mut run = self.active.take()?;
         let site = run.site;
         if !safe(s) || s.tick < run.started || s.tick - run.started > 240 {
