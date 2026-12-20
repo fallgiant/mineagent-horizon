@@ -850,6 +850,15 @@ impl Tactics {
 
     fn ranged(&mut self, s: &Snapshot, t: &EntityInfo, w: &dyn BlockView, style: Style, gap: f64) -> Option<Controls> {
         let slot = usable(s, style.name())?;
+        // A melee hunt may auto-switch to archery before the dedicated
+        // fortress volley starts. Recheck through release so a moving
+        // blaze cannot invalidate the landing lane mid-draw.
+        if self.style == Auto && s.integrated && !t.is_player && t.short_kind() == "blaze"
+            && s.dimension.trim_start_matches("minecraft:") == "the_nether"
+            && !crate::endgame::blaze_recoil_clear(s, w, t)
+        {
+            return None;
+        }
         let (aim,charge) = if style == Bow && !t.is_player && t.short_kind() == "ender_dragon" {
             // A second draw in a two-second flyby otherwise ends with an
             // undercharged arrow when the order expires. Leave one input
@@ -1247,6 +1256,35 @@ mod tests {
 
     fn step(b: &mut Combat, sim: &Sim) -> Controls {
         b.tick(&sim.snapshot(), &sim.world, &TrustAlice).unwrap_or_default()
+    }
+
+    #[test]
+    fn automatic_blaze_archery_cancels_if_knockback_would_cross_lava() {
+        for style in [Bow, Crossbow] {
+            let (mut sim, mut b) = setup(9.);
+            sim.entities[0].kind = "minecraft:blaze".into();
+            sim.give(0, style.name(), 1);
+            sim.give(1, "arrow", 12);
+            let mut s = sim.snapshot();
+            s.integrated = true;
+            s.dimension = "minecraft:the_nether".into();
+            let t = &s.entities[0];
+            let shot = b.tactics.special(&s, t, &sim.world, false, false, true).unwrap();
+            assert!(shot.use_hold);
+            assert_eq!(b.tactics.draw.unwrap().0, style);
+            sim.world.set(BlockPos::new(0, 63, 13), "lava");
+            s.tick += 1;
+            s.using_item = true;
+            let cancel = b.tactics.special(&s, t, &sim.world, false, false, true).unwrap();
+            assert_eq!(cancel.select, Some(1));
+            assert!(!cancel.use_hold && !cancel.use_click);
+            assert!(b.tactics.draw.is_none());
+            s.using_item = false;
+            assert!(b.tactics.special(&s, t, &sim.world, false, false, true).is_none());
+            // Explicit orders remain available even when a drop would be lost.
+            b.tactics.style = style;
+            assert!(b.tactics.special(&s, t, &sim.world, false, false, true).is_some());
+        }
     }
 
     #[test]

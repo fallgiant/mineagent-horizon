@@ -178,7 +178,7 @@ fn ready(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
         || !e.vel.is_finite()
         || e.vel.horizontal_length() > 0.20
         || e.vel.y.abs() > 0.4
-        || !(8.0..=21.).contains(&s.pos.distance(e.pos))
+        || !(6.5..=21.).contains(&s.pos.distance(e.pos))
         || s.players
             .iter()
             .any(|(id, _)| id.is_empty() || !s.player_uuid.eq_ignore_ascii_case(id))
@@ -208,16 +208,17 @@ fn ready(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
     true
 }
 
-pub(crate) fn route(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo, full: bool) -> bool {
-    if !ready(s, w, e) {
-        return false;
+// Hits in the fortress pushed hovering blazes more than three blocks
+// on a single arrow. Aiming at dry feet alone can strand a wounded mob
+// over a lava trench. Keep this check pathfinder-free for combat ticks.
+fn recoil_lane(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> Option<(Vec3, BlockPos, bool)> {
+    if !s.pos.is_finite() || !e.pos.is_finite() || !e.vel.is_finite() {
+        return None;
     }
     let prediction = e
         .pos
         .add(e.vel.horizontal().scale(s.eye().distance(e.pos) / 3.));
-    let Some(target) = landing(w, prediction) else {
-        return false;
-    };
+    let target = landing(w, prediction)?;
     let dir = prediction.sub(s.pos).horizontal().normalize();
     let elevated = plinth(w, target);
     let deck = if elevated {
@@ -226,13 +227,27 @@ pub(crate) fn route(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo, full: bool)
         target
     };
     if landing(w, e.pos).is_none()
-        || ![1., 2.].into_iter().all(|d| {
+        || ![1., 2., 3., 4.].into_iter().all(|d| {
             landing(w, prediction.add(dir.scale(d)))
                 .is_some_and(|p| p == target || p.y.abs_diff(deck.y) <= 1)
         })
     {
+        return None;
+    }
+    Some((prediction, target, elevated))
+}
+
+pub(crate) fn recoil_clear(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> bool {
+    recoil_lane(s, w, e).is_some()
+}
+
+pub(crate) fn route(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo, full: bool) -> bool {
+    if !ready(s, w, e) {
         return false;
     }
+    let Some((prediction, target, elevated)) = recoil_lane(s, w, e) else {
+        return false;
+    };
     if !full {
         return true;
     }
@@ -245,20 +260,16 @@ pub(crate) fn route(s: &Snapshot, w: &dyn BlockView, e: &EntityInfo, full: bool)
 
 impl Endgame {
     pub(in crate::endgame) fn bow_hunt(&mut self, s: &Snapshot, w: &dyn BlockView) -> Option<Step> {
-        self.bow_order(s, w, false)
+        // Campaign marks the new leg as blaze_intercept, preventing
+        // repeated interruption of a flank during the same walk.
+        self.bow_acquire(s, w)
     }
 
-    // A moving survey may intercept with a shot, but must not replace
-    // its own navigation every tick. Only a new acquisition may relocate.
     pub(in crate::endgame) fn bow_acquire(
         &mut self,
         s: &Snapshot,
         w: &dyn BlockView,
     ) -> Option<Step> {
-        self.bow_order(s, w, true)
-    }
-
-    fn bow_order(&mut self, s: &Snapshot, w: &dyn BlockView, relocate: bool) -> Option<Step> {
         if s.tick < self.next_blaze_bow || s.using_item && !s.blocking || kit(s).is_none() {
             return None;
         }
@@ -271,7 +282,7 @@ impl Endgame {
                     .distance_sqr(s.pos)
                     .total_cmp(&b.pos.distance_sqr(s.pos))
             })?;
-        if e.pos.distance_sqr(s.pos) < 64.
+        if e.pos.distance_sqr(s.pos) < 6.5 * 6.5
             || self
                 .cooldown
                 .as_ref()
@@ -286,9 +297,9 @@ impl Endgame {
         {
             return None;
         }
-        self.next_blaze_bow = s.tick.saturating_add(20);
+        self.next_blaze_bow = s.tick.saturating_add(5);
         if !route(s, w, e, true) || crate::combat::blaze_aim(s, e, w).is_none() {
-            return if relocate { self.ranged_flank(s, w, e) } else { None };
+            return self.ranged_flank(s, w, e);
         }
         let (tool, args) = fight(s, "blaze", Some(&e.uuid), None)?;
         let step = (
@@ -308,14 +319,18 @@ impl Endgame {
     // handoff must reacquire and recheck the shot from actual feet.
     fn ranged_flank(&mut self, s: &Snapshot, w: &dyn BlockView, e: &EntityInfo) -> Option<Step> {
         if !ready(s, w, e)
-            || e.pos.distance_sqr(s.pos) < 144.
-            || e.vel.length() > 0.05
-            || s.vel.horizontal_length() > 0.1
-            || !farm::drop_risk(s, w, e.pos)
+            || e.vel.horizontal_length() > 0.05
+            || s.vel.horizontal_length() > 0.18
+            || recoil_clear(s, w, e)
         {
             return None;
         }
-        let target = landing(w, e.pos)?;
+        let top = landing(w, e.pos)?;
+        let target = if plinth(w, top) {
+            top.down().down()
+        } else {
+            top
+        };
         if target.y != s.feet().y || !masonry(w, target.down()) {
             return None;
         }
@@ -333,18 +348,21 @@ impl Endgame {
         *next = s.tick.saturating_add(80);
         let mut options = Vec::new();
         for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            for side in [-4, -3, -2, -1, 0, 1, 2, 3, 4] {
-                let p = target.offset(8 * x - side * z, 0, 8 * z + side * x);
+            for (run, side) in (6..=8).flat_map(|r| (-4..=4).map(move |side| (r, side))) {
+                let p = target.offset(run * x - side * z, 0, run * z + side * x);
                 let gap = p.bottom_center().distance_sqr(e.pos);
-                if !(8.25 * 8.25..=10. * 10.).contains(&gap)
-                    || p.dist_sqr(s.feet()) > 18 * 18
+                if !(6.6 * 6.6..=10. * 10.).contains(&gap)
+                    // A diagonal walk can exceed 18 blocks in 18 steps.
+                    // The actual path below still has a hard move limit.
+                    || p.dist_sqr(s.feet()) > 20 * 20
                     || self.visited.iter().any(|q| q.dist_sqr(p) < 4)
                     || !masonry(w, p.down())
                     || !dry(w, p)
                 {
                     continue;
                 }
-                options.push((p.dist_sqr(s.feet()), p));
+                // Prefer the original standoff when the bridge is wide enough.
+                options.push(((p.dist_sqr(target) < 64, p.dist_sqr(s.feet())), p));
             }
         }
         options.sort_unstable();
@@ -456,13 +474,13 @@ mod tests {
             let pos = |x, z| s.feet().offset(dx * z + dz * x, 0, dz * z - dx * x);
             let base = pos(-2, 11);
             for x in -6..=6 {
-                for z in 2..=13 {
+                for z in 2..=15 {
                     w.set(pos(x, z).down(), "nether_bricks");
                     w.set(pos(x, z).offset(0, 6, 0), "nether_bricks");
                 }
             }
             for x in -6..=0 {
-                for z in 14..=17 {
+                for z in 16..=19 {
                     w.set(pos(x, z).down(), "lava");
                 }
             }
@@ -474,6 +492,13 @@ mod tests {
                 -0.28 * dx as f64,
             ));
             s.entities[0].pos = item.add(Vec3::new(0., 2.19, 0.));
+            let mut near_trench = w.clone();
+            for x in -6..=0 {
+                for z in 14..=15 {
+                    near_trench.set(pos(x, z).down(), "lava");
+                }
+            }
+            assert!(!recoil_clear(&s, &near_trench, &s.entities[0]));
             assert!(
                 approach(&s, &w, item.block()).is_none(),
                 "no direct two-block leap"
@@ -569,6 +594,41 @@ mod tests {
             assert_eq!(tool, "combat.start_entity");
             assert!(args.s("requestId").unwrap().starts_with(HUNT_BOW));
         }
+    }
+
+    #[test]
+    fn moving_survey_can_use_a_short_side_lane_on_a_narrow_bank() {
+        let (mut s, mut w) = field();
+        for x in -6..=6 {
+            for z in 9..=20 {
+                w.set(BlockPos::new(x, 63, z), "nether_bricks");
+            }
+            for z in 21..=24 {
+                w.set(BlockPos::new(x, 63, z), "lava");
+            }
+        }
+        s.pos = Vec3::new(5.5, 64., 12.5);
+        s.vel = Vec3::new(0., 0., 0.12);
+        s.entities[0].pos = Vec3::new(-1.17, 64.2, 19.56);
+        let mut policy = Endgame::default();
+        assert!(!recoil_clear(&s, &w, &s.entities[0]));
+        let (tool, args) = policy
+            .intercept_blaze(&s, &w)
+            .expect("find a protected bank");
+        assert_eq!(tool, "baritone.goto");
+        s.pos = BlockPos::new(
+            args.i("x").unwrap() as i32,
+            args.i("y").unwrap() as i32,
+            args.i("z").unwrap() as i32,
+        )
+        .bottom_center();
+        s.vel = Vec3::new(0., 0., 0.);
+        s.tick += 50;
+        assert!(s.pos.distance(s.entities[0].pos) < 8.);
+        assert!(route(&s, &w, &s.entities[0], true));
+        let (tool, args) = policy.intercept_blaze(&s, &w).unwrap();
+        assert_eq!(tool, "combat.start_entity");
+        assert!(args.s("requestId").unwrap().starts_with(HUNT_BOW));
     }
 
     #[test]

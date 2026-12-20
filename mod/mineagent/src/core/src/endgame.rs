@@ -4,7 +4,7 @@ pub(crate) mod clearance;
 mod cycle;
 mod doors;
 mod fortress;
-pub(crate) use fortress::ranged::{HUNT_BOW, kit as blaze_kit, route as blaze_route};
+pub(crate) use fortress::ranged::{HUNT_BOW, kit as blaze_kit, recoil_clear as blaze_recoil_clear, route as blaze_route};
 pub(crate) use fortress::farm::trench::{BANK as BLAZE_BANK, stationary as blaze_bank};
 mod gallery;
 pub(crate) use fortress::outbound_leg;
