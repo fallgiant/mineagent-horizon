@@ -1,5 +1,7 @@
 //! Move within the progression survey's radius without breaking the desired ore.
 //! Use the existing pinned staircase controller for changes in elevation.
+mod shoulder;
+pub(super) use shoulder::iron_shoulder;
 use super::*;
 use crate::path::{PathContext, cost::INF};
 

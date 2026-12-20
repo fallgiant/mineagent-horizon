@@ -4211,10 +4211,12 @@ impl Brain {
         } else if allow_break && stage.b("freshWorld") == Some(true)
             && next.s("kind") == Some("scout") && ids.contains(&"iron_ore")
             && let Some(m) = gravel_bypass(s, w, &c.ore_surveys)
+                .or_else(|| super::prospect::iron_shoulder(s, w, &c.ore_surveys))
         {
             // Use the pinned single-cut executor and its no-replan guard.
             let gallery = w.block(m.to.down().down()).is_some_and(|b| b.is_air());
-            c.last.set(if gallery { "galleryBypass" } else { "gravelBypass" }, true);
+            let gravel = w.block(m.to.down().down()).is_some_and(|b| b.id == "gravel");
+            c.last.set(if gallery { "galleryBypass" } else if gravel { "gravelBypass" } else { "aquiferBypass" }, true);
             goal = Goal::Block(m.to);
             strategy = "cut_return_step";
             return_step = Some(m);
