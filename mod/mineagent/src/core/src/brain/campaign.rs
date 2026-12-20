@@ -331,6 +331,7 @@ pub(super) struct Campaign {
     lake_recovery: LakeRecovery,
     lava_survey: lava_survey::Survey,
     lake_rearmed: bool,
+    ignition_approached: bool,
     ignition_recycled: bool,
     ignition_crafted: bool,
     return_for_handles: bool,
@@ -1028,6 +1029,7 @@ impl Brain {
             lake_recovery: Default::default(),
             lava_survey: Default::default(),
             lake_rearmed: false,
+            ignition_approached: false,
             ignition_recycled: false,
             ignition_crafted: false,
             return_for_handles: false,
@@ -2665,6 +2667,7 @@ impl Brain {
         c.lake_legs = 0;
         c.deep_lake = Default::default();
         c.lake_rearmed = false;
+        c.ignition_approached = false;
         c.ignition_recycled = false;
         c.ignition_crafted = false;
         c.lava_start = None;
@@ -3547,6 +3550,24 @@ impl Brain {
             goal=Goal::Block(moves.last().unwrap().to);
             surface_walk=Some(moves);
             strategy="leave_stone_stair";
+        // At the survey cap, a new shaft can spend the last ignition
+        // ingot even when a dry bank is only a few steps away. Permit one
+        // proved walk, never another exploration leg or a blind excavation.
+        } else if fresh_scout && !dune_return && !seek_lake && !c.ignition_approached
+            && !c.ignition_recycled && next.i("nearbyMatches") == Some(0)
+            && ids.iter().any(|id| matches!(*id, "iron_ore" | "diamond_ore" | "obsidian"))
+            && s.count("flint") + s.count("gravel") == 0
+            && self.funded_ignition(c, s, w, stage)
+            && let Some(banks) = next.get("ignitionBanks").and_then(Json::as_array)
+            && let Some((bank, moves)) = c.forage.ignition_bank(s, w, banks)
+            && let Some(last) = moves.last()
+            && crate::progression::deep_supply::ignition_at(s, w, &self.events, last.to, bank)
+        {
+            c.ignition_approached = true;
+            goal = Goal::Block(last.to);
+            c.last.set("ignitionBank", bank.arr());
+            surface_walk = Some(moves);
+            strategy = "approach_ignition";
         } else if ore_escape && c.stationary_surveys < 2
             && let Some(mouth) = c.ore_mouth
             && let Some(moves) = vertical::ore_return(s, w, mouth)
@@ -6914,6 +6935,66 @@ mod tests {
         let mut c = b.campaign.take().unwrap();
         c.lake_legs = Campaign::DEFAULT_LAKE_LEGS;
         (b,c,s,w,stage)
+    }
+
+    #[test]
+    fn spent_survey_approaches_one_verified_bank_before_a_blind_shaft() {
+        for (dx, dz, id) in [(1,0,"iron_ore"),(-1,0,"diamond_ore"),(0,1,"obsidian"),(0,-1,"iron_ore")] {
+            let (mut b, mut c, mut s, mut w, stage) = spent_gravel_survey();
+            s.inventory[3] = Some(Item::new("stone_pickaxe", 1));
+            s.block_reach = 4.5;
+            let bank = s.feet().offset(dx*5, -1, dz*5);
+            w.set(bank, "gravel");
+            w.set(bank.down(), "stone");
+            let hint = Json::obj().with("kind", "scout").with("lookFor", vec![id])
+                .with("nearbyMatches", 0).with("ignitionBanks", vec![bank.arr()]);
+            b.scout(&mut c, &s, &w, &stage, &hint);
+            assert_eq!(c.last.s("strategy"), Some("approach_ignition"), "{}", c.last);
+            assert_eq!(c.last.get("ignitionBank"), Some(&Json::from(bank.arr())));
+            assert_eq!(b.nav.moves.last().unwrap().to, bank.offset(-dx, 1, -dz));
+            assert!(b.nav.moves.iter().all(|m| m.breaks.is_empty() && m.place.is_none()));
+            assert_eq!(c.lake_legs, Campaign::DEFAULT_LAKE_LEGS);
+            assert!(!c.lake_rearmed && !c.ignition_recycled && !c.ignition_crafted);
+            // Even if the walk was interrupted at the start, the blind
+            // scout must resume rather than repeatedly approaching gravel.
+            b.nav.stop();
+            b.nav_task = None;
+            b.scout(&mut c, &s, &w, &stage, &hint);
+            assert_ne!(c.last.s("strategy"), Some("approach_ignition"));
+        }
+    }
+
+    #[test]
+    fn missing_unsafe_or_unfunded_ignition_never_blocks_ore_scouts() {
+        for case in ["barren", "wet", "ore", "unfunded", "occupied", "custom", "recent"] {
+            let (mut b, mut c, mut s, mut w, mut stage) = spent_gravel_survey();
+            s.inventory[3] = Some(Item::new("stone_pickaxe", 1));
+            s.block_reach = 4.5;
+            let bank = s.feet().offset(4, -1, 0);
+            if case != "barren" {
+                w.set(bank, "gravel");
+                w.set(bank.down(), "stone");
+            }
+            match case {
+                "wet" => w.set(bank.offset(1, 0, 0), "water"),
+                "unfunded" => s.inventory[2] = None,
+                "occupied" => s.inventory[4] = Some(Item::new("gravel", 1)),
+                "custom" => stage.set("lakeSearchLegs", 48),
+                "recent" => {
+                    b.events.push("mission_step_started", s.millis, Json::obj().with("ignitionReserve", true));
+                }
+                _ => {}
+            }
+            let hint = Json::obj().with("kind", "scout").with("lookFor", vec!["iron_ore"])
+                .with("ignitionBanks", vec![bank.arr()])
+                .with("nearbyMatches", if case == "ore" { 1 } else { 0 });
+            b.scout(&mut c, &s, &w, &stage, &hint);
+            assert!(!c.ignition_approached && !c.lake_rearmed, "{case}: {}", c.last);
+            assert_ne!(c.last.s("strategy"), Some("approach_ignition"), "{case}");
+            if case == "barren" {
+                assert!(b.nav_task.is_some(), "{}", c.last);
+            }
+        }
     }
 
     #[test]

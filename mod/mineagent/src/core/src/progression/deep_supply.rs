@@ -42,6 +42,29 @@ pub(crate) fn conserve(s: &Snapshot) -> bool {
     uses > 0 && uses < 3 * depth + 64
 }
 
+// Confirm the same pinned, one-block trial the next mission can actually
+// dispatch. Limit the preview to the proposed bank, without rescanning the
+// surrounding ore volume or recording a mission event.
+pub(crate) fn ignition_at(
+    s: &Snapshot,
+    w: &dyn BlockView,
+    events: &EventStore,
+    stance: BlockPos,
+    bank: BlockPos,
+) -> bool {
+    let mut arrival = s.clone();
+    arrival.pos = stance.bottom_center();
+    let mut survey = Survey::new(&arrival, w);
+    survey.can_cast = true;
+    survey.dig = true;
+    survey.pinned = true;
+    survey.surveyed = true;
+    survey.sources.insert("gravel".into(), vec![bank]);
+    survey.tier >= 2
+        && survey.pickup_ready(events, "ignitionReserve")
+        && survey.gravel_trial(GatherScope::AdjacentIgnition).is_some()
+}
+
 impl Survey<'_> {
     // The lake survey can finish with one spare ingot, which an iron
     // replacement pick or the last armor craft immediately consumes.

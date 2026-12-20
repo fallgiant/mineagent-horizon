@@ -241,6 +241,35 @@ impl Forage {
         Some((*targets.get(&end)?, moves))
     }
 
+    // An optional diversion from a blind mining trip cannot justify a
+    // staircase. Consider visible banks only and prove the return as well.
+    pub(crate) fn ignition_bank(
+        &self, s: &Snapshot, world: &dyn BlockView, banks: &[Json],
+    ) -> Option<(BlockPos, Vec<Move>)> {
+        let view = frontier::View::new(world);
+        let w = &view;
+        let f = s.feet();
+        if !landing(s, w, f) { return None; }
+        let mut sources = Vec::new();
+        for bank in banks.iter().take(32) {
+            let [x, y, z] = bank.as_array()?.as_slice() else { return None };
+            let p = BlockPos::new(
+                i32::try_from(x.as_i64()?).ok()?,
+                i32::try_from(y.as_i64()?).ok()?,
+                i32::try_from(z.as_i64()?).ok()?,
+            );
+            if f.dist_sqr(p) > 36 || !seam(s, w, p) { continue; }
+            if crate::clear_area::visible_target(w, s.eye(), p)
+                || (s.eye().y > p.y as f64 + 1.
+                    && w.block(p.up()).is_some_and(|b| b.is_air())
+                    && line_of_sight(w, s.eye(), p.up().bottom_center()))
+            {
+                sources.push((f.y - p.y, p));
+            }
+        }
+        self.gravel_face_walk(s, w, &sources)
+    }
+
     // Approach on level ground or issue ONE checked cut. Recompute from
     // observed terrain at the next handoff, including the final gather.
     pub(crate) fn shallow_gravel(

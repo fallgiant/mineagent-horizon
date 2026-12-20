@@ -4296,6 +4296,21 @@ pub fn plan(s: &Snapshot, world: &dyn BlockView, events: &EventStore, args: &Jso
     {
         next = step;
     }
+    // Reuse the ore survey rather than running a second volume scan on
+    // every barren handoff. These are hints only. The campaign must still
+    // observe a dry, reversible walk and the mission must re-pin on arrival.
+    if solo_miner && survey.tier >= 2 && args.b("recoverIgnition") == Some(true)
+        && args.b("creditsRun") == Some(true) && next.s("kind") == Some("scout")
+        && next.i("nearbyMatches") == Some(0) && s.count("iron_ingot") > 0
+        && let Some(gravel) = survey.sources.get("gravel")
+    {
+        let f = s.feet();
+        let mut banks: Vec<_> = gravel.iter().copied().filter(|p| (-2..=1).contains(&(p.y-f.y))).collect();
+        banks.sort_unstable_by_key(|p| f.dist_sqr(*p));
+        if !banks.is_empty() {
+            next.set("ignitionBanks", banks.into_iter().take(32).map(|p| p.arr()).collect::<Vec<_>>());
+        }
+    }
     if fresh_miner && stage == "armor" && let Some(step) = survey.meal_iron(&next, events) {
         stage = "food";
         next = step;
@@ -7648,6 +7663,32 @@ mod tests {
         for key in ["freshWorld", "recoverIgnition", "speedcast", "creditsRun"] {
             assert_ne!(next(&go(&s, &w, a.clone().with(key, false))).s("kind"), Some("finish_ignition"));
         }
+    }
+
+    #[test]
+    fn exhausted_ore_scout_reports_banks_then_repins_from_the_new_lip() {
+        let mut s = lake_runner();
+        s.integrated = true;
+        s.block_reach = 4.5;
+        for (i, id) in ["bucket", "water_bucket", "iron_ingot", "furnace", "coal"].into_iter().enumerate() {
+            s.inventory[12+i] = Some(Item::new(id, 1));
+        }
+        let mut w = GridWorld::flat();
+        let p = s.feet().offset(5, -1, 0);
+        let a = mining("dragon").with("freshWorld", true).with("creditsRun", true).with("recoverIgnition", true);
+        let barren = go(&s, &w, a.clone());
+        assert!(next(&barren).get("ignitionBanks").is_none());
+        w.set(p, "gravel");
+        let scout = go(&s, &w, a.clone());
+        assert_eq!(next(&scout).get("ignitionBanks"), Some(&Json::from(vec![p.arr()])), "{scout}");
+        assert_eq!(next(&scout).s("kind"), Some("scout"));
+        s.pos = p.offset(-1, 1, 0).bottom_center();
+        let gather = go(&s, &w, a.clone());
+        assert_eq!(next(&gather).get("observedAt"), Some(&Json::from(p.arr())), "{gather}");
+        assert_eq!(next(&gather).b("noTerrainEdits"), Some(true));
+        assert_eq!(next(&gather).b("recoverIgnition"), Some(true));
+        w.set(p, "water");
+        assert_ne!(next(&go(&s, &w, a)).b("ignitionReserve"), Some(true));
     }
 
     #[test]
