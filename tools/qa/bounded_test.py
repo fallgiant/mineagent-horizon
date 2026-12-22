@@ -10,6 +10,7 @@ import bounded as b
 
 class Admission(unittest.TestCase):
     def setUp(self):
+        (Path.home()/".cache").mkdir(exist_ok=True)  # absent on fresh CI runners
         tmp = tempfile.TemporaryDirectory(dir=Path.home()/".cache")
         self.addCleanup(tmp.cleanup)
         path = Path(tmp.name)
