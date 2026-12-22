@@ -1,0 +1,26 @@
+name: Task / behavior
+description: A behavior to add or improve, or other development work
+labels: [task]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: The behavior, as one sentence a test could check.
+    validations:
+      required: true
+  - type: input
+    id: area
+    attributes:
+      label: Module(s)
+      placeholder: mod/mineagent/src/core/src/brain/…
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence / context
+      description: Links to docs/STATUS.md lines, docs/results records, failing runs.
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      description: The test or trial that proves it.

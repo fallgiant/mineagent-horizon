@@ -1,6 +1,7 @@
 [package]
 name = "mineagent-horizon-mcp"
 version = "0.1.0"
+license = "GPL-3.0-only"
 edition = "2024"
 publish = false
 description = "MCP server (stdio) for MineAgent on Horizon: MineAgent tool names, routed to a chosen game instance"

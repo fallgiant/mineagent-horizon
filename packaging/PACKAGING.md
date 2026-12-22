@@ -13,7 +13,7 @@ dist/             built zips (+ .sha256, latest.zip symlink)
 ## Make a new package
 
 ```sh
-./package.sh --check            # this repo @ live-fixes, run the core tests first
+./package.sh --check            # this repo @ HEAD, run the core tests first
 ./package.sh --ref <branch|sha> # a different commit
 ./package.sh --source /path/to/horizon-mineagent --ref HEAD
 ```
@@ -27,8 +27,8 @@ Only committed work is packaged (`git archive`). Uncommitted WIP in the source t
 ## Moving to a newer Horizon
 
 The mod is compiled against one exact Horizon build. The pin lives in `mod/mineagent/horizon-mod.toml` (`horizon = "<commit>"`) in the port repo. When the port moves:
-1. Update `HORIZON_VERSION` at the top of `package.sh` to the matching nightly tag. `package.sh` refuses to build when the two disagree.
-2. Bump `LAUNCHER_VERSION`, `LAUNCHER_URL` and `LAUNCHER_SHA256` if that Horizon needs a newer launcher. Get the checksum with `curl -fsSL <url> | sha256sum`.
+1. Update `HORIZON_VERSION` in `pins.env` (repo root) to the matching nightly tag. `package.sh` refuses to build when the two disagree.
+2. Bump `LAUNCHER_VERSION`, `LAUNCHER_URL` and `LAUNCHER_SHA256` in `pins.env` if that Horizon needs a newer launcher. Get the checksum with `curl -fsSL <url> | sha256sum`.
 3. Run `./package.sh --check`.
 
 ## Testing a package before sending it

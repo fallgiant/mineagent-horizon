@@ -1,0 +1,25 @@
+name: Bug report
+description: The bot did something wrong, or a script/build failed
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Build id and commit
+      placeholder: native-7ec3f5b-xxxxxxxxxxxx @ abc1234
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: Scenario file, seed, coordinates, or the steps you ran. Attach the incident file or a `mineagent record` folder if you have one (strip account names and server addresses).
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      render: text

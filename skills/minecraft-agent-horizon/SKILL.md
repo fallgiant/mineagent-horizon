@@ -10,7 +10,7 @@ The server is `mineagent-horizon`, a separate server from the Java `mineagent` o
 ## 0. Pick the game
 - `mineagent_instances` lists running Horizon games that have the MineAgent native mod.
 - Every tool takes `instance` (for example `horizon-2`) or `account` (the in-game player name). With exactly one game running you may omit both. With several running, always pass one, and keep one listen loop per instance.
-- If none is running, use `horizon-multi 1` for the primary profile or `horizon-multi 5` for all profiles. Check `horizon-multi --status` before issuing commands. See `~/horizon-mineagent-live/README.md`. Do not start games unless asked.
+- If none is running, use `horizon-multi 1` for the primary profile or `horizon-multi 5` for all profiles. Check `horizon-multi --status` before issuing commands. See the repository README. Do not start games unless asked.
 - `horizon_control({instance, command})` sends one raw horizon-ctl line, such as `state`, `inventory`, `blocks x1 y1 z1 x2 y2 z2` or `screenshot`. Use it for reads the MineAgent tools lack.
 
 ## 1. Persistent listening is the task

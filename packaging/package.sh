@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build a self-contained MineAgent-for-Horizon zip from the port's git repository.
 #
-#   ./package.sh                                  # from the repo this script lives in, at live-fixes
+#   ./package.sh                                  # from the repo this script lives in, at HEAD
 #   ./package.sh --ref some-branch-or-sha
 #   ./package.sh --source /path/to/repo --ref HEAD
 #   ./package.sh --check                          # also run the core tests before packaging
@@ -12,7 +12,7 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SOURCE="${MINEAGENT_SOURCE:-$(git -C "$HERE" rev-parse --show-toplevel)}"
-REF="live-fixes"
+REF="HEAD"
 CHECK=0
 while (($#)); do
   case "$1" in
@@ -24,11 +24,10 @@ while (($#)); do
   esac
 done
 
-# Pins. Bump these together when moving the port to a newer Horizon (and update horizon-mod.toml).
-LAUNCHER_VERSION=0.2.110
-LAUNCHER_URL="https://github.com/horizon-rust/horizon/releases/download/launcher%40${LAUNCHER_VERSION}/horizon-launcher-linux-x86_64.tar.gz"
-LAUNCHER_SHA256=1d5b42bde5f8bf3618e179ef718f50a1eeea61144519d13cf8ce0e063750d0ab
-HORIZON_VERSION=nightly-2026-12-13-7ec3f5b
+# Pins live in pins.env at the repo root (shared with scripts/). Bump them together with
+# horizon-mod.toml when moving the port to a newer Horizon.
+# shellcheck source=../pins.env
+source "$HERE/../pins.env"
 
 git -C "$SOURCE" rev-parse --git-dir >/dev/null || { echo "Not a git repo: $SOURCE" >&2; exit 1; }
 COMMIT=$(git -C "$SOURCE" rev-parse "$REF^{commit}")

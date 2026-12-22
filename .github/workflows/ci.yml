@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
+jobs:
+  rust:
+    name: Core + MCP tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            mod/mineagent/src/core -> ${{ github.workspace }}/target
+            mcp -> ${{ github.workspace }}/target
+      - run: scripts/test.sh core
+      - run: scripts/test.sh mcp
+      - run: scripts/build-mcp.sh
+
+  python:
+    name: QA fixture tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: scripts/test.sh python
+
+  scripts:
+    name: Shell scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: bash -n
+        run: for f in scripts/*.sh packaging/package.sh packaging/payload/install.sh tools/horizon-multi; do bash -n "$f"; done
+      - name: python CLI compiles
+        run: python3 -m py_compile packaging/payload/mineagent
