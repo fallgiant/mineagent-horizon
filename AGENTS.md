@@ -45,7 +45,8 @@ The adapter crate (`mod/mineagent/Cargo.toml`) only compiles through `horizon-la
 - Branch from `main`, named `<you>/<topic>`. Open a draft PR early so others see what you're touching. Rebase on `main` before asking for review.
 - Claim work by commenting on (or opening) a GitHub issue. Check open PRs for the same module before starting.
 - Big subsystems (`brain/`, `endgame/`, `combat/`, `path/`, `speedcast/`) have many small files on purpose. Add a new file for a new behavior rather than growing a shared one, so parallel work merges cleanly.
-- CI (`.github/workflows/ci.yml`) must be green before merge.
+- `main` is the default development branch and has no CI, so run `make test` yourself before every merge. CI (`.github/workflows/ci.yml`) runs only on `release` and on PRs into it.
+- `release` only receives tested work from `main`. Never develop on it or branch from it.
 
 ## Not available to outside contributors
 

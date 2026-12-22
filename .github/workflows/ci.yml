@@ -1,9 +1,11 @@
 name: CI
 
+# Runs only for the release branch. Day-to-day development on main relies on `make test` locally.
 on:
   push:
-    branches: [main]
+    branches: [release]
   pull_request:
+    branches: [release]
   workflow_dispatch:
 
 concurrency:

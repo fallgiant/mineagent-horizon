@@ -18,7 +18,11 @@ You need Rust 1.85+ and Python 3.10+. Live testing additionally needs Linux x86_
 2. **Branch** from `main`: `<your-name>/<topic>`.
 3. **Write the test first** in `mod/mineagent/src/core` (simulator scenario or fixture), then the change. For QA tooling add a `*_test.py` beside the script.
 4. **Run `make test`.** If you tested live, add the record under `docs/results/` and update `docs/STATUS.md` honestly (see AGENTS.md rule 2).
-5. **Open a PR** using the template. Keep it to one behavior. CI must pass; one approving review is needed to merge.
+5. **Open a PR** using the template. Keep it to one behavior. PRs target `main`, where CI does not run, so say in the PR that `make test` passed.
+
+## Releasing
+
+`main` is for development. `release` holds release-ready code and is the only branch with CI. Maintainers open a PR from `main` into `release` and merge it once CI is green, then build the zip from it with `packaging/package.sh --ref release --check`.
 
 ## Using an agent
 
