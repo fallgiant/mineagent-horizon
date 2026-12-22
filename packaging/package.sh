@@ -70,6 +70,7 @@ strip "$STAGE/bin/mineagent-horizon-mcp" 2>/dev/null || true
 
 # 4. Scripts, docs, scenarios.
 cp -a "$HERE/payload/." "$STAGE/"
+cp "$HERE/../LICENSE" "$STAGE/LICENSE"
 find "$STAGE" -name __pycache__ -prune -exec rm -rf {} +
 chmod +x "$STAGE/install.sh" "$STAGE/mineagent"
 cat > "$STAGE/VERSION.env" <<EOF
